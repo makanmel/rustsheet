@@ -1,8 +1,8 @@
 # RustSheet
 
 A lightweight desktop spreadsheet written in Rust with [egui](https://github.com/emilk/egui).
-One sheet, CSV persistence, Excel-style formulas — built TDD-first: the engine/model is
-covered by unit tests and the UI is a thin shell on top.
+One sheet, CSV & XLSX persistence, Excel-style formulas — built TDD-first: the engine/model
+is covered by unit tests and the UI is a thin shell on top.
 
 ![Rust](https://img.shields.io/badge/rust-%23000000.svg?logo=rust&logoColor=white)
 
@@ -15,16 +15,31 @@ covered by unit tests and the UI is a thin shell on top.
 - **Typed values** — numbers, `TRUE`/`FALSE`, dates (`YYYY-MM-DD`), text, plus
   `#ERR!`/`#REF!`/`#DIV/0!`/`#NAME?`/`#CYCLE!` errors. Scientific notation display
   (`6.74E+97`) for extreme magnitudes.
+- **Cell styles** — bold/italic, font family, text/fill colors, left/center/right
+  alignment, and number formats (`0`, `0.00`, `0%`, `0.0%`, `yyyy-mm-dd`). Styled-but-empty
+  cells are preserved, including through XLSX round-trips.
+- **Selection** — single cell, drag/Shift+click ranges, whole row/column via header click,
+  select-all via the corner or `Ctrl+A`. `Delete` clears contents only (formats survive).
+- **Fill handle** — drag the selection's corner square: literals repeat, numbers/dates
+  step, formulas shift references.
+- **Clipboard** — copy/cut/paste as TSV with formula ref-shifting; cut ranges clear on
+  paste.
+- **Insert/delete rows & columns** — right-click a header; cells move, formula references
+  re-target (`A5` → `A6` below an insert), ranges shrink, deleted references become `#REF!`.
+- **XLSX** — load/save `.xlsx` with formulas, shared formulas, cached values, styles and
+  number formats round-tripping. Save As keeps the original format.
 - **CSV** — `;` separator with quoting; Save preserves formulas, Export flattens to
   computed values. Loads 1M-row files in seconds via a streaming byte parser.
-- **Undo/redo** — `Ctrl+Z` / `Ctrl+Shift+Z` (`Ctrl+Y`), committed edits coalesce.
-- **Background workers** — all mutations (edit, load, undo, auto-fit) run on worker
-  threads; the sheet stays visible with a spinner in the status bar. Job panics are
+- **Undo/redo** — `Ctrl+Z` / `Ctrl+Shift+Z` (`Ctrl+Y`), committed edits coalesce; grid
+  operations undo as a single step.
+- **Background workers** — all mutations (edit, load, undo, auto-fit, insert/delete) run on
+  worker threads; the sheet stays visible with a spinner in the status bar. Job panics are
   caught and reported instead of hanging.
-- **Column resize & auto-fit** — drag a header boundary, double-click it to auto-fit
-  to the widest cell (measured with the real render font).
+- **Column resize & auto-fit** — drag a header boundary (edge only), double-click it to
+  auto-fit to the widest cell (measured with the real render font).
 - **Dirty tracking** — Save/Don't save/Cancel prompt on close or open when the
   document has unsaved changes.
+- **About** — `?` button on the toolbar shows version/build and feature highlights.
 
 ## Keys
 
@@ -34,7 +49,10 @@ covered by unit tests and the UI is a thin shell on top.
 | `F2` or double-click | edit cell in place |
 | `Esc` | cancel edit |
 | Arrows / `Home` / `End` / `PgUp` / `PgDn` | navigate (`Ctrl` jumps to edges) |
-| `Delete` | clear cell |
+| `Ctrl+A` | select all |
+| `Ctrl+C` / `Ctrl+X` / `Ctrl+V` | copy / cut / paste |
+| `Ctrl+Z` / `Ctrl+Y` | undo / redo |
+| `Delete` | clear cell contents (keeps formatting) |
 | typing | overwrite selected cell |
 
 ## Build & run
@@ -43,7 +61,7 @@ covered by unit tests and the UI is a thin shell on top.
 cargo run --release
 ```
 
-Debug builds work but are noticeably slower on large CSVs — use `--release`.
+Debug builds work but are noticeably slower on large files — use `--release`.
 
 ## Tests
 
@@ -51,18 +69,19 @@ Debug builds work but are noticeably slower on large CSVs — use `--release`.
 cargo test
 ```
 
-Covers model parsing/formatting, the formula lexer/parser, engine evaluation and
-cycle detection, CSV round-trips, and undo. `stress.csv` (1M rows) is generated
-locally and gitignored — the load test skips when absent.
+Covers model parsing/formatting, the formula lexer/parser and ref-shifting, engine
+evaluation and cycle detection, insert/delete grid ops, CSV & XLSX round-trips, and undo.
+`stress.csv` (1M rows) is generated locally and gitignored — the load test skips when absent.
 
 ## Layout
 
-- `src/model.rs` — `CellRef`, `Value`, display formatting
-- `src/formula.rs` — lexer + recursive-descent parser → `Expr` AST
+- `src/model.rs` — `CellRef`, `Value`, `Style`, `NumFmt`, display formatting
+- `src/formula.rs` — lexer + recursive-descent parser → `Expr` AST, ref shift/adjust
 - `src/engine.rs` — `Sheet`: sparse `FxHashMap` cells, recalc on a big-stack thread,
-  re-parses formulas on eval (memory > cache speed)
+  insert/delete rows & columns, re-parses formulas on eval (memory > cache speed)
 - `src/csv_io.rs` — streaming CSV load/save/export
-- `src/undo.rs` — `UndoStack`
-- `src/app.rs` — egui shell: grid painter, scrolling, worker-job pipeline
+- `src/xlsx_io.rs` — XLSX load (zip + XML) & save (`rust_xlsxwriter`), styles & numFmts
+- `src/undo.rs` — `UndoStack` (cell edits, style edits, whole-sheet snapshots)
+- `src/app.rs` — egui shell: grid painter, scrolling, selection, worker-job pipeline
 
 See [SPEC.md](SPEC.md) for the behavioral spec.

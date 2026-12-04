@@ -27,6 +27,9 @@ pub enum Expr {
     Cmp(CmpOp, Box<Expr>, Box<Expr>),
     /// name uppercased
     Func(String, Vec<Expr>),
+    /// a ref whose cell was deleted — parses `#REF!`, prints `#REF!`,
+    /// evaluates to the #REF! error
+    ErrRef,
 }
 
 impl Expr {
@@ -60,6 +63,215 @@ impl Expr {
             _ => {}
         }
     }
+
+    /// Shift all cell refs by (dcol, drow) — for fill/copy/paste.
+    /// Refs that would go negative become `Err` markers handled by callers
+    /// (kept as RefError flag on the whole expression is overkill — the
+    /// serializer emits #REF! for them).
+    pub fn shifted(&self, dcol: i64, drow: i64) -> Expr {
+        let shift_ref = |r: &CellRef| -> Expr {
+            let c = r.col as i64 + dcol;
+            let w = r.row as i64 + drow;
+            if c < 0 || w < 0 {
+                // unrepresentable — produce a parse-invalid marker; the
+                // caller turns the whole formula into an #REF! literal
+                Expr::Num(f64::NAN)
+            } else {
+                Expr::Cell(CellRef {
+                    col: c as u32,
+                    row: w as u32,
+                })
+            }
+        };
+        match self {
+            Expr::Cell(r) => shift_ref(r),
+            Expr::Range(a, b) => {
+                let sa = shift_cellref(*a, dcol, drow);
+                let sb = shift_cellref(*b, dcol, drow);
+                match (sa, sb) {
+                    (Some(a2), Some(b2)) => Expr::Range(a2, b2),
+                    _ => Expr::Num(f64::NAN),
+                }
+            }
+            Expr::Neg(e) => Expr::Neg(Box::new(e.shifted(dcol, drow))),
+            Expr::Add(a, b) => Expr::Add(
+                Box::new(a.shifted(dcol, drow)),
+                Box::new(b.shifted(dcol, drow)),
+            ),
+            Expr::Sub(a, b) => Expr::Sub(
+                Box::new(a.shifted(dcol, drow)),
+                Box::new(b.shifted(dcol, drow)),
+            ),
+            Expr::Mul(a, b) => Expr::Mul(
+                Box::new(a.shifted(dcol, drow)),
+                Box::new(b.shifted(dcol, drow)),
+            ),
+            Expr::Div(a, b) => Expr::Div(
+                Box::new(a.shifted(dcol, drow)),
+                Box::new(b.shifted(dcol, drow)),
+            ),
+            Expr::Cmp(op, a, b) => Expr::Cmp(
+                *op,
+                Box::new(a.shifted(dcol, drow)),
+                Box::new(b.shifted(dcol, drow)),
+            ),
+            Expr::Func(n, args) => Expr::Func(
+                n.clone(),
+                args.iter().map(|a| a.shifted(dcol, drow)).collect(),
+            ),
+            _ => self.clone(),
+        }
+    }
+
+    /// True if any ref underflowed during `shifted` (NaN marker).
+    pub fn has_shift_error(&self) -> bool {
+        match self {
+            Expr::Num(n) => n.is_nan(),
+            Expr::Neg(e) => e.has_shift_error(),
+            Expr::Add(a, b)
+            | Expr::Sub(a, b)
+            | Expr::Mul(a, b)
+            | Expr::Div(a, b)
+            | Expr::Cmp(_, a, b) => a.has_shift_error() || b.has_shift_error(),
+            Expr::Func(_, args) => args.iter().any(|a| a.has_shift_error()),
+            _ => false,
+        }
+    }
+
+    /// Serialize back to formula source (without the leading '=').
+    pub fn to_source(&self) -> String {
+        match self {
+            Expr::Num(n) => {
+                if n.is_nan() {
+                    "#REF!".into()
+                } else {
+                    crate::model::fmt_num(*n)
+                }
+            }
+            Expr::Str(s) => format!("\"{s}\""),
+            Expr::Bool(b) => if *b { "TRUE" } else { "FALSE" }.into(),
+            Expr::DateLit(d) => {
+                let (y, m, dd) = crate::model::civil_from_days(*d);
+                format!("{y:04}-{m:02}-{dd:02}")
+            }
+            Expr::Cell(r) => r.to_string(),
+            Expr::Range(a, b) => format!("{a}:{b}"),
+            Expr::Neg(e) => format!("-{}", e.to_source()),
+            Expr::Add(a, b) => format!("({}+{})", a.to_source(), b.to_source()),
+            Expr::Sub(a, b) => format!("({}-{})", a.to_source(), b.to_source()),
+            Expr::Mul(a, b) => format!("({}*{})", a.to_source(), b.to_source()),
+            Expr::Div(a, b) => format!("({}/{})", a.to_source(), b.to_source()),
+            Expr::Cmp(op, a, b) => format!(
+                "({}{}{})",
+                a.to_source(),
+                match op {
+                    CmpOp::Eq => "=",
+                    CmpOp::Ne => "<>",
+                    CmpOp::Lt => "<",
+                    CmpOp::Le => "<=",
+                    CmpOp::Gt => ">",
+                    CmpOp::Ge => ">=",
+                },
+                b.to_source()
+            ),
+            Expr::Func(n, args) => format!(
+                "{}({})",
+                n,
+                args.iter()
+                    .map(|a| a.to_source())
+                    .collect::<Vec<_>>()
+                    .join(";")
+            ),
+            Expr::ErrRef => "#REF!".into(),
+        }
+    }
+}
+
+fn shift_cellref(r: CellRef, dcol: i64, drow: i64) -> Option<CellRef> {
+    let c = r.col as i64 + dcol;
+    let w = r.row as i64 + drow;
+    (c >= 0 && w >= 0).then_some(CellRef {
+        col: c as u32,
+        row: w as u32,
+    })
+}
+
+/// A structural row/column operation on the sheet grid.
+#[derive(Debug, Clone, Copy)]
+pub enum GridOp {
+    /// new row at index — existing cells at/after it move down
+    InsertRow(u32),
+    /// row removed — its cells drop, refs to them become #REF!
+    DeleteRow(u32),
+    InsertCol(u32),
+    DeleteCol(u32),
+}
+
+/// Where a cell ref lands after `op`. `range_end` marks a range
+/// endpoint: a deleted endpoint clamps to whatever slid into its place
+/// so the range shrinks instead of dying outright.
+pub fn adjust_ref(r: CellRef, op: GridOp, range_end: bool) -> Option<CellRef> {
+    fn del(i: u32, v: u32, range_end: bool) -> Option<u32> {
+        if v < i {
+            Some(v)
+        } else if v > i {
+            Some(v - 1)
+        } else if range_end {
+            Some(i)
+        } else {
+            None
+        }
+    }
+    match op {
+        GridOp::InsertRow(i) => Some(CellRef {
+            col: r.col,
+            row: if r.row >= i { r.row + 1 } else { r.row },
+        }),
+        GridOp::InsertCol(i) => Some(CellRef {
+            col: if r.col >= i { r.col + 1 } else { r.col },
+            row: r.row,
+        }),
+        GridOp::DeleteRow(i) => del(i, r.row, range_end).map(|row| CellRef { col: r.col, row }),
+        GridOp::DeleteCol(i) => del(i, r.col, range_end).map(|col| CellRef { col, row: r.row }),
+    }
+}
+
+impl Expr {
+    /// Adjust refs for a row/column insert or delete. A deleted single
+    /// ref becomes the NaN marker (`to_source` prints `#REF!`); a range
+    /// loses its deleted rows/cols via endpoint clamping and dies only
+    /// when it lay entirely on the deleted line.
+    pub fn adjusted(&self, op: GridOp) -> Expr {
+        match self {
+            Expr::Cell(r) => match adjust_ref(*r, op, false) {
+                Some(r2) => Expr::Cell(r2),
+                None => Expr::ErrRef,
+            },
+            Expr::Range(a, b) => {
+                // entirely on the deleted line → dead range
+                let gone = |r: CellRef| adjust_ref(r, op, false).is_none();
+                if gone(*a) && gone(*b) {
+                    Expr::ErrRef
+                } else {
+                    let a2 = adjust_ref(*a, op, true).expect("clamped endpoint");
+                    let b2 = adjust_ref(*b, op, true).expect("clamped endpoint");
+                    Expr::Range(a2, b2)
+                }
+            }
+            Expr::Neg(e) => Expr::Neg(Box::new(e.adjusted(op))),
+            Expr::Add(a, b) => Expr::Add(Box::new(a.adjusted(op)), Box::new(b.adjusted(op))),
+            Expr::Sub(a, b) => Expr::Sub(Box::new(a.adjusted(op)), Box::new(b.adjusted(op))),
+            Expr::Mul(a, b) => Expr::Mul(Box::new(a.adjusted(op)), Box::new(b.adjusted(op))),
+            Expr::Div(a, b) => Expr::Div(Box::new(a.adjusted(op)), Box::new(b.adjusted(op))),
+            Expr::Cmp(op2, a, b) => {
+                Expr::Cmp(*op2, Box::new(a.adjusted(op)), Box::new(b.adjusted(op)))
+            }
+            Expr::Func(n, args) => {
+                Expr::Func(n.clone(), args.iter().map(|a| a.adjusted(op)).collect())
+            }
+            _ => self.clone(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -75,6 +287,8 @@ enum Tok {
     RParen,
     Semi,
     Colon,
+    /// `#REF!` produced by deleting a referenced row/col
+    ErrRef,
 }
 
 fn lex(src: &str) -> Result<Vec<Tok>, String> {
@@ -100,6 +314,14 @@ fn lex(src: &str) -> Result<Vec<Tok>, String> {
             ':' => {
                 out.push(Tok::Colon);
                 i += 1;
+            }
+            '#' => {
+                if src[i..].starts_with("#REF!") {
+                    out.push(Tok::ErrRef);
+                    i += 5;
+                } else {
+                    return Err(format!("unexpected char '{c}'"));
+                }
             }
             '+' | '-' | '*' | '/' => {
                 out.push(Tok::Op(c));
@@ -345,6 +567,7 @@ impl Parser {
                     _ => Err("expected ')'".into()),
                 }
             }
+            Tok::ErrRef => Ok(Expr::ErrRef),
             _ => Err("unexpected token".into()),
         }
     }

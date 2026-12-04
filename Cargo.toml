@@ -1,10 +1,13 @@
 [package]
 name = "rustsheet"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 
 [dependencies]
 eframe = "0.31"
 egui_extras = { version = "0.31", features = ["image"] }
+quick-xml = "0.42.0"
 rfd = "0.15"
+rust_xlsxwriter = "0.105.0"
 rustc-hash = "2"
+zip = "9.9.0"

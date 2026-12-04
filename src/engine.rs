@@ -1,5 +1,5 @@
-use crate::formula::{CmpOp, Expr, parse_formula};
-use crate::model::{CellRef, Value};
+use crate::formula::{CmpOp, Expr, GridOp, adjust_ref, parse_formula};
+use crate::model::{CellRef, Style, Value};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::sync::Arc;
 
@@ -13,6 +13,8 @@ pub struct Cell {
     /// allocations dominated the sheet's memory. Raw text is re-parsed
     /// during evaluation instead (each cell parses once per recalc).
     pub value: Value,
+    /// Visual style — allocated only when the cell is actually styled.
+    pub style: Option<Box<Style>>,
 }
 
 #[derive(Default, Clone)]
@@ -52,14 +54,25 @@ impl Sheet {
     }
 
     /// Set raw text (typing semantics), re-evaluate everything.
+    /// Clearing a styled cell keeps it as a styled-but-empty cell —
+    /// Delete clears contents only, not formats (Excel semantics).
     pub fn set_raw(&mut self, r: &CellRef, raw: &str) {
         let raw = raw.trim();
         if raw.is_empty() {
-            self.cells.remove(r);
+            match self.cells.get_mut(r) {
+                Some(c) if c.style.is_some() => {
+                    c.raw = "".into();
+                    c.value = Value::Empty;
+                }
+                _ => {
+                    self.cells.remove(r);
+                }
+            }
         } else {
             let cell = self.cells.entry(*r).or_insert(Cell {
                 raw: "".into(),
                 value: Value::Empty,
+                style: None,
             });
             cell.raw = raw.into();
         }
@@ -77,11 +90,86 @@ impl Sheet {
             Cell {
                 raw: raw.into(),
                 value: Value::Empty,
+                style: None,
             },
         );
     }
 
     pub fn finish_bulk(&mut self) {
+        self.recalc();
+    }
+
+    /// Set or clear a cell's visual style. Creates a blank cell when the
+    /// target has no content yet (Excel keeps styled-but-empty cells too).
+    /// Does NOT recalc — styles don't affect values.
+    pub fn set_style(&mut self, r: &CellRef, style: Option<Style>) {
+        match self.cells.get_mut(r) {
+            Some(c) => {
+                c.style = style.map(Box::new);
+                // a cell holding neither content nor style is dead weight
+                if c.raw.is_empty() && c.style.is_none() {
+                    self.cells.remove(r);
+                }
+            }
+            None => {
+                if style.is_some() {
+                    self.cells.insert(
+                        *r,
+                        Cell {
+                            raw: "".into(),
+                            value: Value::Empty,
+                            style: style.map(Box::new),
+                        },
+                    );
+                }
+            }
+        }
+    }
+
+    /// Borrow a cell's style, if any.
+    pub fn style(&self, r: &CellRef) -> Option<&Style> {
+        self.cells.get(r).and_then(|c| c.style.as_deref())
+    }
+
+    /// Insert a row at index `i`; cells at/below move down, formulas
+    /// pointing past it re-target, refs into it stay (the row is new).
+    pub fn insert_row(&mut self, i: u32) {
+        self.shift_grid(GridOp::InsertRow(i));
+    }
+
+    /// Delete row `i`: its cells drop, refs to them become `#REF!`.
+    pub fn delete_row(&mut self, i: u32) {
+        self.shift_grid(GridOp::DeleteRow(i));
+    }
+
+    /// Insert a column at index `i`.
+    pub fn insert_col(&mut self, i: u32) {
+        self.shift_grid(GridOp::InsertCol(i));
+    }
+
+    /// Delete column `i`: its cells drop, refs to them become `#REF!`.
+    pub fn delete_col(&mut self, i: u32) {
+        self.shift_grid(GridOp::DeleteCol(i));
+    }
+
+    /// Rebuild the cell map under `op`: positions move, cells on a
+    /// deleted line drop, and every formula raw is rewritten through
+    /// `Expr::adjusted` (a deleted ref serializes as `#REF!` inline,
+    /// same as Excel). One recalc at the end.
+    fn shift_grid(&mut self, op: GridOp) {
+        let old = std::mem::take(&mut self.cells);
+        self.cells = old
+            .into_iter()
+            .filter_map(|(r, mut c)| {
+                let pos = adjust_ref(r, op, false)?;
+                if let Some(src) = c.raw.strip_prefix('=').map(str::to_string) {
+                    if let Ok(e) = parse_formula(&src) {
+                        c.raw = format!("={}", e.adjusted(op).to_source()).into();
+                    }
+                }
+                Some((pos, c))
+            })
+            .collect();
         self.recalc();
     }
 
@@ -175,6 +263,7 @@ impl Sheet {
             Expr::DateLit(d) => Value::Date(*d),
             Expr::Cell(r) => self.eval_cell(r, memo, visiting, stack),
             Expr::Range(..) => Value::Error("#ERR!".into()), // range outside func
+            Expr::ErrRef => Value::Error("#REF!".into()),
             Expr::Neg(inner) => {
                 let v = self.eval_expr(inner, memo, visiting, stack);
                 match v.as_num() {
@@ -258,10 +347,90 @@ impl Sheet {
         visiting: &mut FxHashSet<CellRef>,
         stack: &mut Vec<CellRef>,
     ) -> Value {
-        if !matches!(name, "SUM" | "AVG" | "MIN" | "MAX") {
+        // scalar/logical functions — eager args, no ranges
+        match name {
+            "IF" => {
+                if args.len() < 2 || args.len() > 3 {
+                    return Value::Error("#ERR!".into());
+                }
+                let c = self.eval_expr(&args[0], memo, visiting, stack);
+                if let Value::Error(_) = c {
+                    return c;
+                }
+                let Some(b) = c.as_bool() else {
+                    return Value::Error("#ERR!".into());
+                };
+                // lazy like Excel: only the taken branch is evaluated
+                return if b {
+                    self.eval_expr(&args[1], memo, visiting, stack)
+                } else if args.len() == 3 {
+                    self.eval_expr(&args[2], memo, visiting, stack)
+                } else {
+                    Value::Bool(false)
+                };
+            }
+            "AND" | "OR" => {
+                let mut acc = name == "AND";
+                for arg in args {
+                    let v = self.eval_expr(arg, memo, visiting, stack);
+                    if let Value::Error(_) = v {
+                        return v;
+                    }
+                    if let Some(b) = v.as_bool() {
+                        match name {
+                            "AND" => acc &= b,
+                            _ => acc |= b,
+                        }
+                    }
+                }
+                return Value::Bool(acc);
+            }
+            "NOT" => {
+                if args.len() != 1 {
+                    return Value::Error("#ERR!".into());
+                }
+                let v = self.eval_expr(&args[0], memo, visiting, stack);
+                if let Value::Error(_) = v {
+                    return v;
+                }
+                return match v.as_bool() {
+                    Some(b) => Value::Bool(!b),
+                    None => Value::Error("#ERR!".into()),
+                };
+            }
+            "ABS" => {
+                if args.len() != 1 {
+                    return Value::Error("#ERR!".into());
+                }
+                let v = self.eval_expr(&args[0], memo, visiting, stack);
+                return match v.as_num() {
+                    Some(n) => Value::Number(n.abs()),
+                    None => v.propagate_or("#ERR!"),
+                };
+            }
+            "ROUND" => {
+                if args.len() != 2 {
+                    return Value::Error("#ERR!".into());
+                }
+                let v = self.eval_expr(&args[0], memo, visiting, stack);
+                let Some(n) = v.as_num() else {
+                    return v.propagate_or("#ERR!");
+                };
+                let d = self.eval_expr(&args[1], memo, visiting, stack);
+                let Some(digits) = d.as_num() else {
+                    return d.propagate_or("#ERR!");
+                };
+                let m = 10f64.powi(digits as i32);
+                return Value::Number((n * m).round() / m);
+            }
+            _ => {}
+        }
+
+        if !matches!(name, "SUM" | "AVG" | "MIN" | "MAX" | "COUNT" | "COUNTA") {
             return Value::Error("#NAME?".into());
         }
         let mut vals: Vec<f64> = Vec::new();
+        let mut nonempty: usize = 0;
         for arg in args {
             if let Expr::Range(a, b) = arg {
                 for row in a.row.min(b.row)..=a.row.max(b.row) {
@@ -269,8 +438,12 @@ impl Sheet {
                         let v = self.eval_cell(&CellRef { col, row }, memo, visiting, stack);
                         match v {
                             Value::Error(_) => return v,
-                            _ if v.is_aggregate_member() => vals.push(v.as_num().unwrap()),
-                            _ => {}
+                            _ if v.is_aggregate_member() => {
+                                vals.push(v.as_num().unwrap());
+                                nonempty += 1;
+                            }
+                            Value::Empty => {}
+                            _ => nonempty += 1, // text counts for COUNTA only
                         }
                     }
                 }
@@ -278,12 +451,22 @@ impl Sheet {
                 let v = self.eval_expr(arg, memo, visiting, stack);
                 match v {
                     Value::Error(_) => return v,
-                    _ if v.is_aggregate_member() => vals.push(v.as_num().unwrap()),
+                    _ if v.is_aggregate_member() => {
+                        vals.push(v.as_num().unwrap());
+                        nonempty += 1;
+                    }
                     Value::Empty => {}
+                    // bare text argument: COUNTA counts it; other aggregates #ERR!
+                    Value::Text(_) if name == "COUNTA" => nonempty += 1,
                     Value::Text(_) => return Value::Error("#ERR!".into()),
                     _ => {}
                 }
             }
+        }
+        match name {
+            "COUNT" => return Value::Number(vals.len() as f64),
+            "COUNTA" => return Value::Number(nonempty as f64),
+            _ => {}
         }
         if vals.is_empty() {
             return match name {
@@ -314,6 +497,17 @@ impl Value {
         match self {
             Value::Error(_) => self,
             _ => Value::Error(code.into()),
+        }
+    }
+
+    /// Boolean coercion for IF/AND/OR/NOT conditions:
+    /// Bool → itself, Number → != 0, Empty → false. Text/Error → None.
+    fn as_bool(&self) -> Option<bool> {
+        match self {
+            Value::Bool(b) => Some(*b),
+            Value::Number(n) => Some(*n != 0.0),
+            Value::Empty => Some(false),
+            _ => None,
         }
     }
 }

@@ -104,6 +104,31 @@ fn parse_errors() {
 }
 
 #[test]
+#[test]
+fn shift_and_serialize() {
+    // refs shift by offset; serialization reparses to an equal AST
+    let e = parse_formula("A1+B2*SUM(C1:D4)").unwrap();
+    let s = e.shifted(2, 3);
+    let src = s.to_source();
+    let reparsed = parse_formula(&src).unwrap();
+    assert_eq!(reparsed, s);
+    // A1→C4, B2→D5, C1:D4→E4:F7
+    assert!(src.contains('C'));
+    assert!(src.contains('E'));
+    let refs = reparsed.refs();
+    assert!(refs.contains(&CellRef { col: 2, row: 3 }));
+    assert!(refs.contains(&CellRef { col: 3, row: 4 }));
+}
+
+#[test]
+fn shift_underflow_is_error() {
+    let e = parse_formula("A1*2").unwrap();
+    let s = e.shifted(0, -5);
+    assert!(s.has_shift_error());
+    assert!(s.to_source().contains("#REF!"));
+}
+
+#[test]
 fn expr_refs_extraction() {
     let e = parse_formula("A1+B2*SUM(C1:D4)").unwrap();
     let mut refs = e.refs();

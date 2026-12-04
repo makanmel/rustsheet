@@ -60,6 +60,160 @@ impl FromStr for CellRef {
     }
 }
 
+/// How a number renders on screen. `Date` also applies to bare numbers
+/// (treated as days since 1970-01-01, like an Excel serial).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum NumFmt {
+    /// fixed decimals: `0.00` → 123.5 shows "123.50"
+    Fixed(u8),
+    /// percent: `0.0%` → 0.1234 shows "12.3%"
+    Percent(u8),
+    /// yyyy-mm-dd
+    Date,
+}
+
+impl NumFmt {
+    /// Toolbar/combobox label.
+    pub fn label(self) -> String {
+        self.xlsx_code()
+    }
+
+    /// XLSX format code (also the label — both are the Excel syntax).
+    pub fn xlsx_code(self) -> String {
+        match self {
+            NumFmt::Fixed(d) => {
+                if d == 0 {
+                    "0".into()
+                } else {
+                    format!("0.{}", "0".repeat(d as usize))
+                }
+            }
+            NumFmt::Percent(d) => {
+                if d == 0 {
+                    "0%".into()
+                } else {
+                    format!("0.{}%", "0".repeat(d as usize))
+                }
+            }
+            NumFmt::Date => "yyyy\\-mm\\-dd".into(),
+        }
+    }
+
+    /// The presets offered in the toolbar.
+    pub const PRESETS: &[NumFmt] = &[
+        NumFmt::Fixed(0),
+        NumFmt::Fixed(2),
+        NumFmt::Percent(0),
+        NumFmt::Percent(1),
+        NumFmt::Date,
+    ];
+}
+
+/// Per-cell visual style. Boxed on `Cell` so unstyled cells cost only a
+/// pointer (styles are rare; 2M cells must not grow unconditionally).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Style {
+    /// faux-bold: painter draws the text twice with a 1px x offset
+    /// (egui's default fonts have no real bold weight)
+    pub bold: bool,
+    /// italic text — rendered with the family's italic face when the
+    /// font variant is registered
+    pub italic: bool,
+    /// index into `FONTS`; None = default monospace
+    pub font: Option<u8>,
+    /// text color; None = theme default
+    pub text_color: Option<[u8; 3]>,
+    /// cell background fill; None = transparent
+    pub fill_color: Option<[u8; 3]>,
+    /// explicit alignment; None = auto (numbers/dates right, rest left)
+    pub align: Option<HAlign>,
+    /// number format; None = General
+    pub num_fmt: Option<NumFmt>,
+}
+
+/// System font candidates: (family, regular, italic, bold, bold-italic)
+/// file names inside the OS font directory. `Style::font` indexes this
+/// table so `Style` stays `Copy` and a missing file just isn't offered.
+pub const FONTS: &[(&str, &str, &str, &str, &str)] = &[
+    (
+        "Consolas",
+        "consola.ttf",
+        "consolai.ttf",
+        "consolab.ttf",
+        "consolaz.ttf",
+    ),
+    (
+        "Arial",
+        "arial.ttf",
+        "ariali.ttf",
+        "arialbd.ttf",
+        "arialbi.ttf",
+    ),
+    (
+        "Calibri",
+        "calibri.ttf",
+        "calibrii.ttf",
+        "calibrib.ttf",
+        "calibriz.ttf",
+    ),
+    (
+        "Segoe UI",
+        "segoeui.ttf",
+        "segoeuii.ttf",
+        "segoeuib.ttf",
+        "segoeuiz.ttf",
+    ),
+    (
+        "Courier New",
+        "cour.ttf",
+        "couri.ttf",
+        "courbd.ttf",
+        "courbi.ttf",
+    ),
+    (
+        "Times New Roman",
+        "times.ttf",
+        "timesi.ttf",
+        "timesbd.ttf",
+        "timesbi.ttf",
+    ),
+    (
+        "Georgia",
+        "georgia.ttf",
+        "georgiai.ttf",
+        "georgiab.ttf",
+        "georgiaz.ttf",
+    ),
+    (
+        "Verdana",
+        "verdana.ttf",
+        "verdanai.ttf",
+        "verdanab.ttf",
+        "verdanaz.ttf",
+    ),
+];
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum HAlign {
+    Left,
+    Center,
+    Right,
+}
+
+impl Default for Style {
+    fn default() -> Self {
+        Style {
+            bold: false,
+            italic: false,
+            font: None,
+            text_color: None,
+            fill_color: None,
+            align: None,
+            num_fmt: None,
+        }
+    }
+}
+
 /// Computed cell value.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Value {
@@ -75,6 +229,27 @@ pub enum Value {
 
 impl Value {
     pub fn display(&self) -> String {
+        self.display_fmt(None)
+    }
+
+    /// `display` honoring a cell style's `num_fmt`. Only `Number` obeys
+    /// Fixed/Percent; `Date` formats both Number (as a serial) and Date.
+    pub fn display_fmt(&self, style: Option<&Style>) -> String {
+        let nf = style.and_then(|s| s.num_fmt);
+        match (self, nf) {
+            (Value::Number(n), Some(NumFmt::Fixed(d))) => format!("{:.*}", d as usize, n),
+            (Value::Number(n), Some(NumFmt::Percent(d))) => {
+                format!("{:.*}%", d as usize, n * 100.0)
+            }
+            (Value::Number(n), Some(NumFmt::Date)) => {
+                let (y, m, d) = civil_from_days(n.trunc() as i64);
+                format!("{y:04}-{m:02}-{d:02}")
+            }
+            _ => self.display_plain(),
+        }
+    }
+
+    fn display_plain(&self) -> String {
         match self {
             Value::Empty => String::new(),
             Value::Number(n) => fmt_num(*n),
@@ -118,7 +293,7 @@ impl Value {
     }
 }
 
-fn fmt_num(n: f64) -> String {
+pub(crate) fn fmt_num(n: f64) -> String {
     if n == n.trunc() && n.abs() < 1e15 {
         format!("{}", n as i64)
     } else if n.is_finite() && n != 0.0 && (n.abs() >= 1e15 || n.abs() < 1e-6) {

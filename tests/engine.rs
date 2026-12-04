@@ -81,6 +81,45 @@ fn range_functions() {
 }
 
 #[test]
+fn logical_functions() {
+    let mut sh = Sheet::new();
+    sh.set_raw(&r("A1"), "5");
+    sh.set_raw(&r("B1"), "=IF(A1>3;\"big\";\"small\")");
+    sh.set_raw(&r("B2"), "=IF(A1>10;\"big\";\"small\")");
+    sh.set_raw(&r("B3"), "=IF(A1>10;\"big\")");
+    // lazy branch: the losing branch is not evaluated (no #DIV/0!)
+    sh.set_raw(&r("B4"), "=IF(A1>3;1;1/0)");
+    sh.set_raw(&r("C1"), "=AND(A1>3;A1<10)");
+    sh.set_raw(&r("C2"), "=OR(A1>10;A1<3)");
+    sh.set_raw(&r("C3"), "=NOT(A1>3)");
+    sh.set_raw(&r("D1"), "=ABS(-2.5)");
+    sh.set_raw(&r("D2"), "=ROUND(3.14159;2)");
+    assert_eq!(sh.value(&r("B1")).display(), "big");
+    assert_eq!(sh.value(&r("B2")).display(), "small");
+    assert_eq!(sh.value(&r("B3")).display(), "FALSE");
+    assert_eq!(num(&sh, "B4"), 1.0);
+    assert_eq!(sh.value(&r("C1")).display(), "TRUE");
+    assert_eq!(sh.value(&r("C2")).display(), "FALSE");
+    assert_eq!(sh.value(&r("C3")).display(), "FALSE");
+    assert_eq!(num(&sh, "D1"), 2.5);
+    assert_eq!(num(&sh, "D2"), 3.14);
+}
+
+#[test]
+fn count_functions() {
+    let mut sh = Sheet::new();
+    for (cell, v) in [("A1", "1"), ("A2", "2"), ("A3", "txt")] {
+        sh.set_raw(&r(cell), v);
+    }
+    sh.set_raw(&r("B1"), "=COUNT(A1:A5)");
+    sh.set_raw(&r("B2"), "=COUNTA(A1:A5)");
+    sh.set_raw(&r("B3"), "=COUNTA(A1:A3;\"x\")");
+    assert_eq!(num(&sh, "B1"), 2.0);
+    assert_eq!(num(&sh, "B2"), 3.0);
+    assert_eq!(num(&sh, "B3"), 4.0);
+}
+
+#[test]
 fn function_mixed_args_and_case() {
     let mut sh = Sheet::new();
     sh.set_raw(&r("A1"), "2");
@@ -205,4 +244,80 @@ fn empty_cell_in_arithmetic_is_zero() {
     // empty ignored in SUM
     sh.set_raw(&r("A2"), "=SUM(B1:B10)");
     assert_eq!(num(&sh, "A2"), 0.0);
+}
+
+#[test]
+fn insert_row_shifts_cells_and_refs() {
+    let mut sh = Sheet::new();
+    sh.set_raw(&r("A1"), "1");
+    sh.set_raw(&r("A2"), "2");
+    sh.set_raw(&r("B1"), "=A2*10");
+    sh.set_raw(&r("C1"), "=SUM(A1:A2)");
+
+    sh.insert_row(1); // new row 2 (index 1)
+
+    assert_eq!(sh.raw(&r("A1")), "1");
+    assert_eq!(sh.raw(&r("A3")), "2");
+    // refs past the insert point re-target
+    assert_eq!(sh.raw(&r("B1")), "=(A3*10)");
+    // ranges grow to keep covering the moved cell
+    assert_eq!(sh.raw(&r("C1")), "=SUM(A1:A3)");
+    assert_eq!(num(&sh, "B1"), 20.0);
+}
+
+#[test]
+fn delete_row_drops_line_and_breaks_refs() {
+    let mut sh = Sheet::new();
+    sh.set_raw(&r("A1"), "1");
+    sh.set_raw(&r("A2"), "2");
+    sh.set_raw(&r("A3"), "3");
+    sh.set_raw(&r("B1"), "=A2+10"); // ref into the deleted row
+    sh.set_raw(&r("B3"), "=A3+10"); // survives on row 3, slides to B2
+    sh.set_raw(&r("C1"), "=SUM(A1:A3)");
+    sh.set_raw(&r("C3"), "=SUM(A2:A2)"); // range entirely on deleted line
+
+    sh.delete_row(1); // delete row 2
+
+    assert_eq!(sh.raw(&r("A2")), "3");
+    assert_eq!(sh.raw(&r("B1")), "=(#REF!+10)");
+    assert_eq!(sh.raw(&r("B2")), "=(A2+10)");
+    assert_eq!(sh.raw(&r("C1")), "=SUM(A1:A2)");
+    assert_eq!(sh.raw(&r("C2")), "=SUM(#REF!)");
+    match sh.value(&r("B1")) {
+        Value::Error(e) => assert_eq!(e, "#REF!"),
+        v => panic!("got {}", v.display()),
+    }
+}
+
+#[test]
+fn insert_delete_col() {
+    let mut sh = Sheet::new();
+    sh.set_raw(&r("A1"), "1");
+    sh.set_raw(&r("B1"), "2");
+    sh.set_raw(&r("C1"), "=B1*10");
+
+    sh.insert_col(1); // new column B
+    assert_eq!(sh.raw(&r("C1")), "2");
+    assert_eq!(sh.raw(&r("D1")), "=(C1*10)");
+
+    sh.delete_col(0); // delete column A
+    assert_eq!(sh.raw(&r("B1")), "2");
+    assert_eq!(sh.raw(&r("C1")), "=(B1*10)");
+    assert_eq!(num(&sh, "C1"), 20.0);
+}
+
+#[test]
+fn clear_keeps_style() {
+    use rustsheet::model::Style;
+    let mut sh = Sheet::new();
+    sh.set_raw(&r("A1"), "5");
+    sh.set_style(&r("A1"), Some(Style::default()));
+    // Delete key = set_raw("") — content goes, style stays
+    sh.set_raw(&r("A1"), "");
+    assert_eq!(sh.raw(&r("A1")), "");
+    assert!(sh.style(&r("A1")).is_some());
+    // clearing an unstyled cell still drops it entirely
+    sh.set_raw(&r("B1"), "x");
+    sh.set_raw(&r("B1"), "");
+    assert!(sh.cell(&r("B1")).is_none());
 }
