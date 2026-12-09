@@ -580,3 +580,121 @@ fn sumif_countif() {
     sh.set_raw(&r("C4"), "=SUMIF(A1:A4;D1;B1:B4)");
     assert_eq!(num(&sh, "C4"), 40.0);
 }
+
+#[test]
+fn remaining_simple_functions() {
+    let mut sh = Sheet::new();
+    for (cell, value) in [
+        ("A1", "10"),
+        ("A2", "20"),
+        ("A3", "20"),
+        ("A4", "40"),
+        ("B1", "ten"),
+        ("B2", "first"),
+        ("B3", "last"),
+        ("B4", "forty"),
+        ("D1", "Cat"),
+        ("E1", "dog"),
+        ("F1", "cow"),
+        ("D2", "1"),
+        ("E2", "2"),
+        ("F2", "3"),
+    ] {
+        sh.set_raw(&r(cell), value);
+    }
+    for (formula, expected) in [
+        ("=MEDIAN(A1:A3)", "20"),
+        ("=MEDIAN(A1:A4)", "20"),
+        ("=MEDIAN(A1;40)", "25"),
+        ("=MEDIAN(D1:F2)", "2"),
+        ("=MEDIAN(Z1:Z2)", "#DIV/0!"),
+        ("=MEDIAN(1;1/0)", "#DIV/0!"),
+        ("=MEDIAN()", "#ERR!"),
+        ("=VLOOKUP(20;A1:B4;2)", "first"),
+        ("=VLOOKUP(20;B4:A1;2;FALSE)", "first"),
+        ("=VLOOKUP(20;A1:B4;2;TRUE)", "last"),
+        ("=VLOOKUP(30;A1:B4;2;TRUE)", "last"),
+        ("=VLOOKUP(99;A1:B4;2;TRUE)", "forty"),
+        ("=VLOOKUP(5;A1:B4;2;TRUE)", "#N/A"),
+        ("=VLOOKUP(30;A1:B4;2)", "#N/A"),
+        ("=HLOOKUP(\"c?T\";D1:F2;2)", "1"),
+        ("=HLOOKUP(\"c*\";D1:F2;2;FALSE)", "1"),
+        ("=HLOOKUP(\"cat\";D1:F2;2;TRUE)", "1"),
+        ("=HLOOKUP(\"missing\";D1:F2;2)", "#N/A"),
+        ("=VLOOKUP(10;A1;1)", "10"),
+        ("=VLOOKUP(10;A1:B4;0)", "#ERR!"),
+        ("=VLOOKUP(10;A1:B4;3)", "#ERR!"),
+        ("=HLOOKUP(\"cat\";D1:F2;3)", "#ERR!"),
+        ("=VLOOKUP(10;A1:B4)", "#ERR!"),
+        ("=VLOOKUP(10;42;1)", "#ERR!"),
+        ("=VLOOKUP(1/0;A1:B4;2)", "#DIV/0!"),
+        ("=VLOOKUP(10;A1:B4;1/0)", "#DIV/0!"),
+        ("=VLOOKUP(10;A1:B4;2;1/0)", "#DIV/0!"),
+        ("=TEXT(1234.5;\"#,##0.00\")", "1,234.50"),
+        ("=TEXT(0.125;\"0.0%\")", "12.5%"),
+        ("=TEXT(12;\"0.00\")", "12.00"),
+        ("=TEXT(DATE(2024;2;29);\"yyyy-mm-dd\")", "2024-02-29"),
+        ("=TEXT(0;\"yyyy-mm-dd\")", "1970-01-01"),
+        ("=TEXT(12.5;\"General\")", "12.5"),
+        ("=TEXT(1/0;\"0\")", "#DIV/0!"),
+        ("=TEXT(1;2)", "#ERR!"),
+        ("=TEXT(1)", "#ERR!"),
+        ("=LEFT(\"\u{e9}\u{732b}\u{1f642}ab\";2)", "\u{e9}\u{732b}"),
+        ("=RIGHT(\"\u{e9}\u{732b}\u{1f642}ab\";3)", "\u{1f642}ab"),
+        (
+            "=MID(\"\u{e9}\u{732b}\u{1f642}ab\";2;2)",
+            "\u{732b}\u{1f642}",
+        ),
+        ("=MID(\"abc\";9;2)", ""),
+        ("=RIGHT(\"abc\";99)", "abc"),
+        ("=LEFT(\"abc\";0)", ""),
+        ("=RIGHT(\"abc\";0)", ""),
+        ("=LEFT(1234;2.9)", "12"),
+        ("=MID(\"abc\";0;2)", "#ERR!"),
+        ("=MID(\"abc\";1;-1)", "#ERR!"),
+        ("=LEFT(\"abc\";-1)", "#ERR!"),
+        ("=RIGHT(\"abc\";\"x\")", "#ERR!"),
+        ("=LEFT(1/0;2)", "#DIV/0!"),
+        ("=MID(\"abc\";1)", "#ERR!"),
+        ("=RIGHT(\"abc\";1;2)", "#ERR!"),
+        (
+            "=CONCAT(\"Hi \";12;TRUE;Z1;DATE(2024;1;1))",
+            "Hi 12TRUE2024-01-01",
+        ),
+        ("=CONCAT(\"x\";1/0)", "#DIV/0!"),
+        ("=CONCAT()", "#ERR!"),
+        ("=NOW(1)", "#ERR!"),
+    ] {
+        sh.set_raw(&r("H1"), formula);
+        assert_eq!(sh.value(&r("H1")).display(), expected, "{formula}");
+    }
+    let other = sh.clone();
+    sh.set_extern("Main", &[("Data", &other)]);
+    sh.set_raw(&r("H1"), "=VLOOKUP(40;Data!A1:B4;2)");
+    assert_eq!(sh.value(&r("H1")), &Value::Text("forty".into()));
+    sh.set_raw(&r("H1"), "=MEDIAN(Data!A1:A4)");
+    assert_eq!(num(&sh, "H1"), 20.0);
+    sh.set_raw(&r("B1"), "=1/0");
+    sh.set_raw(&r("H1"), "=VLOOKUP(10;A1:B4;2)");
+    assert_eq!(sh.value(&r("H1")).display(), "#DIV/0!");
+    sh.set_raw(&r("B1"), "");
+    assert_eq!(sh.value(&r("H1")), &Value::Empty);
+}
+
+#[test]
+fn function_now_fractional_serial() {
+    let serial = || {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs_f64()
+            / 86400.0
+    };
+    let before = serial();
+    let mut sh = Sheet::new();
+    sh.set_raw(&r("A1"), "=NOW()");
+    let after = serial();
+    let actual = num(&sh, "A1");
+    assert!(actual >= before && actual <= after);
+    assert!(actual.fract() >= 0.0 && actual.fract() < 1.0);
+}

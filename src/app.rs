@@ -3704,16 +3704,17 @@ impl eframe::App for SheetApp {
                     ui.add_space(8.0);
                     ui.label(egui::RichText::new("Recent changes").strong());
                     for line in [
+                        "New functions: MEDIAN, VLOOKUP, HLOOKUP, TEXT,",
+                        "LEFT/RIGHT/MID, NOW, CONCAT, SUMIF/COUNTIF,",
+                        "TODAY/YEAR/MONTH/DAY",
                         "Multi-tab workbooks — + adds a sheet, double-click",
                         "a tab renames it; sheets save in one .xlsx",
                         "Cross-sheet references: Sheet2!A1, 'My Sheet'!A1,",
                         "2022!B367:2022!B372 — works in ranges and functions",
                         "Colored outlines mark referenced cells while",
-                        "editing a formula, like Excel does",
+                        "editing a formula; F4 cycles $ anchors",
                         "Format dropdown: currencies, free-text codes,",
                         "and .0+/.0- decimal stepper buttons",
-                        "Blank or numeric-looking text now coerces in",
-                        "arithmetic instead of failing with #ERR!",
                     ] {
                         ui.label(format!("• {line}"));
                     }

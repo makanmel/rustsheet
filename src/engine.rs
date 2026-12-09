@@ -1,5 +1,6 @@
 use crate::formula::{CmpOp, Expr, GridOp, adjust_ref, parse_formula};
 use crate::model::{CellRef, Style, Value, civil_from_days, days_from_civil, days_in_month};
+use crate::xlsx_io::parse_fmt_code;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::sync::Arc;
 
@@ -403,6 +404,167 @@ impl Sheet {
         let name = if name == "AVERAGE" { "AVG" } else { name };
         // scalar/logical functions — eager args, no ranges
         match name {
+            "VLOOKUP" | "HLOOKUP" => {
+                if !(3..=4).contains(&args.len()) {
+                    return Value::Error("#ERR!".into());
+                }
+                let (sheet, a, b) = match &args[1] {
+                    Expr::Range(a, b) => (None, a.cell, b.cell),
+                    Expr::SheetRange(s, a, b) => (Some(s), a.cell, b.cell),
+                    Expr::Cell(r) => (None, r.cell, r.cell),
+                    Expr::SheetCell(s, r) => (Some(s), r.cell, r.cell),
+                    _ => return Value::Error("#ERR!".into()),
+                };
+                let val = self.eval_expr(&args[0], memo, visiting, stack);
+                if matches!(val, Value::Error(_)) {
+                    return val;
+                }
+                let index = self.eval_expr(&args[2], memo, visiting, stack);
+                let Some(n) = index.as_num() else {
+                    return index.propagate_or("#ERR!");
+                };
+                let (col0, col1) = (a.col.min(b.col), a.col.max(b.col));
+                let (row0, row1) = (a.row.min(b.row), a.row.max(b.row));
+                let vertical = name == "VLOOKUP";
+                let size = if vertical {
+                    col1 - col0 + 1
+                } else {
+                    row1 - row0 + 1
+                };
+                if !n.is_finite() || n.trunc() < 1.0 || n.trunc() > size as f64 {
+                    return Value::Error("#ERR!".into());
+                }
+                let offset = n.trunc() as u32 - 1;
+                let approximate = if let Some(arg) = args.get(3) {
+                    let v = self.eval_expr(arg, memo, visiting, stack);
+                    let Some(b) = v.as_bool() else {
+                        return v.propagate_or("#ERR!");
+                    };
+                    b
+                } else {
+                    false
+                };
+                let crit = if approximate {
+                    match Criterion::of(&val) {
+                        Criterion::Num(_, n) => Criterion::Num(CmpOp::Le, n),
+                        Criterion::Txt(_, s) => Criterion::Txt(CmpOp::Le, s),
+                    }
+                } else {
+                    Criterion::of(&val)
+                };
+                let mut read = |r: CellRef| {
+                    if let Some(s) = sheet {
+                        self.extern_sheets
+                            .get(&s.to_uppercase())
+                            .and_then(|m| m.get(&r))
+                            .cloned()
+                            .unwrap_or(Value::Empty)
+                    } else {
+                        self.eval_cell(&r, memo, visiting, stack)
+                    }
+                };
+                let mut found = None;
+                let (first, last) = if vertical { (row0, row1) } else { (col0, col1) };
+                for pos in first..=last {
+                    let key = if vertical {
+                        CellRef {
+                            col: col0,
+                            row: pos,
+                        }
+                    } else {
+                        CellRef {
+                            col: pos,
+                            row: row0,
+                        }
+                    };
+                    let v = read(key);
+                    if matches!(v, Value::Error(_)) {
+                        return v;
+                    }
+                    if crit.matches(&v) {
+                        found = Some(if vertical {
+                            CellRef {
+                                col: col0 + offset,
+                                row: pos,
+                            }
+                        } else {
+                            CellRef {
+                                col: pos,
+                                row: row0 + offset,
+                            }
+                        });
+                        if !approximate {
+                            break;
+                        }
+                    }
+                }
+                return found
+                    .map(&mut read)
+                    .unwrap_or_else(|| Value::Error("#N/A".into()));
+            }
+            "TEXT" | "LEFT" | "RIGHT" | "MID" | "CONCAT" => {
+                let valid = match name {
+                    "MID" => args.len() == 3,
+                    "CONCAT" => !args.is_empty(),
+                    _ => args.len() == 2,
+                };
+                if !valid {
+                    return Value::Error("#ERR!".into());
+                }
+                let vals: Vec<Value> = args
+                    .iter()
+                    .map(|a| self.eval_expr(a, memo, visiting, stack))
+                    .collect();
+                if let Some(e) = vals.iter().find(|v| matches!(v, Value::Error(_))) {
+                    return e.clone();
+                }
+                if name == "CONCAT" {
+                    return Value::Text(vals.iter().map(Value::display).collect());
+                }
+                if name == "TEXT" {
+                    let Value::Text(code) = &vals[1] else {
+                        return Value::Error("#ERR!".into());
+                    };
+                    let style = Style {
+                        num_fmt: parse_fmt_code(code),
+                        ..Style::default()
+                    };
+                    return Value::Text(vals[0].display_fmt(Some(&style)));
+                }
+                let text = vals[0].display();
+                let Some(n) = vals[if name == "MID" { 2 } else { 1 }].as_num() else {
+                    return Value::Error("#ERR!".into());
+                };
+                if !n.is_finite() || n < 0.0 {
+                    return Value::Error("#ERR!".into());
+                }
+                let count = n.trunc() as usize;
+                let start = match name {
+                    "MID" => {
+                        let Some(start) = vals[1].as_num() else {
+                            return Value::Error("#ERR!".into());
+                        };
+                        if !start.is_finite() || start.trunc() < 1.0 {
+                            return Value::Error("#ERR!".into());
+                        }
+                        (start.trunc() as usize).saturating_sub(1)
+                    }
+                    "RIGHT" => text.chars().count().saturating_sub(count),
+                    _ => 0,
+                };
+                return Value::Text(text.chars().skip(start).take(count).collect());
+            }
+            "NOW" => {
+                if !args.is_empty() {
+                    return Value::Error("#ERR!".into());
+                }
+                return Value::Number(
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs_f64() / 86400.0)
+                        .unwrap_or(0.0),
+                );
+            }
             "IF" => {
                 if args.len() < 2 || args.len() > 3 {
                     return Value::Error("#ERR!".into());
@@ -561,8 +723,14 @@ impl Sheet {
             _ => {}
         }
 
-        if !matches!(name, "SUM" | "AVG" | "MIN" | "MAX" | "COUNT" | "COUNTA") {
+        if !matches!(
+            name,
+            "SUM" | "AVG" | "MIN" | "MAX" | "COUNT" | "COUNTA" | "MEDIAN"
+        ) {
             return Value::Error("#NAME?".into());
+        }
+        if name == "MEDIAN" && args.is_empty() {
+            return Value::Error("#ERR!".into());
         }
         let mut vals: Vec<f64> = Vec::new();
         let mut nonempty: usize = 0;
@@ -638,6 +806,15 @@ impl Sheet {
             };
         }
         match name {
+            "MEDIAN" => {
+                vals.sort_by(f64::total_cmp);
+                let mid = vals.len() / 2;
+                Value::Number(if vals.len() % 2 == 0 {
+                    vals[mid - 1] / 2.0 + vals[mid] / 2.0
+                } else {
+                    vals[mid]
+                })
+            }
             "SUM" => Value::Number(vals.iter().sum()),
             "AVG" => Value::Number(vals.iter().sum::<f64>() / vals.len() as f64),
             "MIN" => Value::Number(vals.iter().copied().fold(f64::INFINITY, f64::min)),
