@@ -55,10 +55,12 @@ pub enum Expr {
     /// case-insensitively (Excel)
     SheetCell(String, Ref),
     Range(Ref, Ref),
+    ColumnRange(Option<String>, Ref, Ref),
     /// `Sheet2!A1:B2` — both endpoints on the named sheet
     SheetRange(String, Ref, Ref),
     Neg(Box<Expr>),
     Add(Box<Expr>, Box<Expr>),
+    Concat(Box<Expr>, Box<Expr>),
     Sub(Box<Expr>, Box<Expr>),
     Mul(Box<Expr>, Box<Expr>),
     Div(Box<Expr>, Box<Expr>),
@@ -84,6 +86,7 @@ impl Expr {
     fn collect_refs(&self, out: &mut Vec<CellRef>) {
         match self {
             Expr::Cell(r) => out.push(r.cell),
+            Expr::ColumnRange(..) => {}
             Expr::Range(a, b) | Expr::SheetRange(_, a, b) => {
                 for row in a.cell.row.min(b.cell.row)..=a.cell.row.max(b.cell.row) {
                     for col in a.cell.col.min(b.cell.col)..=a.cell.col.max(b.cell.col) {
@@ -93,6 +96,7 @@ impl Expr {
             }
             Expr::Neg(e) => e.collect_refs(out),
             Expr::Add(a, b)
+            | Expr::Concat(a, b)
             | Expr::Sub(a, b)
             | Expr::Mul(a, b)
             | Expr::Div(a, b)
@@ -136,6 +140,16 @@ impl Expr {
                     _ => Expr::Num(f64::NAN),
                 }
             }
+            Expr::ColumnRange(sheet, a, b) => {
+                match (shift_ref(*a, dcol, 0), shift_ref(*b, dcol, 0)) {
+                    (Some(a), Some(b)) => Expr::ColumnRange(sheet.clone(), a, b),
+                    _ => Expr::ErrRef,
+                }
+            }
+            Expr::Concat(a, b) => Expr::Concat(
+                Box::new(a.shifted(dcol, drow)),
+                Box::new(b.shifted(dcol, drow)),
+            ),
             Expr::Neg(e) => Expr::Neg(Box::new(e.shifted(dcol, drow))),
             Expr::Add(a, b) => Expr::Add(
                 Box::new(a.shifted(dcol, drow)),
@@ -180,6 +194,14 @@ impl Expr {
                 Some(n) => Expr::SheetRange((*n).to_string(), *a, *b),
                 None => Expr::ErrRef,
             },
+            Expr::ColumnRange(Some(s), a, b) if hit(s) => match to {
+                Some(n) => Expr::ColumnRange(Some(n.to_string()), *a, *b),
+                None => Expr::ErrRef,
+            },
+            Expr::Concat(a, b) => Expr::Concat(
+                Box::new(a.retarget_sheet(from, to)),
+                Box::new(b.retarget_sheet(from, to)),
+            ),
             Expr::Neg(e) => Expr::Neg(Box::new(e.retarget_sheet(from, to))),
             Expr::Add(a, b) => Expr::Add(
                 Box::new(a.retarget_sheet(from, to)),
@@ -216,6 +238,7 @@ impl Expr {
             Expr::Num(n) => n.is_nan(),
             Expr::Neg(e) => e.has_shift_error(),
             Expr::Add(a, b)
+            | Expr::Concat(a, b)
             | Expr::Sub(a, b)
             | Expr::Mul(a, b)
             | Expr::Div(a, b)
@@ -235,7 +258,7 @@ impl Expr {
                     crate::model::fmt_num(*n)
                 }
             }
-            Expr::Str(s) => format!("\"{s}\""),
+            Expr::Str(s) => format!("\"{}\"", s.replace('"', "\"\"")),
             Expr::Bool(b) => if *b { "TRUE" } else { "FALSE" }.into(),
             Expr::DateLit(d) => {
                 let (y, m, dd) = crate::model::civil_from_days(*d);
@@ -247,8 +270,23 @@ impl Expr {
                 format!("{}!{a}:{b}", sheet_name_src(s))
             }
             Expr::Range(a, b) => format!("{a}:{b}"),
+            Expr::ColumnRange(sheet, a, b) => {
+                let col = |r: &Ref| {
+                    format!(
+                        "{}{}",
+                        if r.abs_col { "$" } else { "" },
+                        CellRef::col_name(r.cell.col)
+                    )
+                };
+                let prefix = sheet
+                    .as_ref()
+                    .map(|s| format!("{}!", sheet_name_src(s)))
+                    .unwrap_or_default();
+                format!("{prefix}{}:{}", col(a), col(b))
+            }
             Expr::Neg(e) => format!("-{}", e.to_source()),
             Expr::Add(a, b) => format!("({}+{})", a.to_source(), b.to_source()),
+            Expr::Concat(a, b) => format!("({}&{})", a.to_source(), b.to_source()),
             Expr::Sub(a, b) => format!("({}-{})", a.to_source(), b.to_source()),
             Expr::Mul(a, b) => format!("({}*{})", a.to_source(), b.to_source()),
             Expr::Div(a, b) => format!("({}/{})", a.to_source(), b.to_source()),
@@ -364,8 +402,23 @@ impl Expr {
                     Expr::Range(Ref { cell: a2, ..*a }, Ref { cell: b2, ..*b })
                 }
             }
+            Expr::ColumnRange(None, a, b) => {
+                if matches!(op, GridOp::InsertRow(_) | GridOp::DeleteRow(_)) {
+                    return self.clone();
+                }
+                if adjust_ref(a.cell, op, false).is_none()
+                    && adjust_ref(b.cell, op, false).is_none()
+                {
+                    Expr::ErrRef
+                } else {
+                    let a2 = adjust_ref(a.cell, op, true).unwrap();
+                    let b2 = adjust_ref(b.cell, op, true).unwrap();
+                    Expr::ColumnRange(None, Ref { cell: a2, ..*a }, Ref { cell: b2, ..*b })
+                }
+            }
             Expr::Neg(e) => Expr::Neg(Box::new(e.adjusted(op))),
             Expr::Add(a, b) => Expr::Add(Box::new(a.adjusted(op)), Box::new(b.adjusted(op))),
+            Expr::Concat(a, b) => Expr::Concat(Box::new(a.adjusted(op)), Box::new(b.adjusted(op))),
             Expr::Sub(a, b) => Expr::Sub(Box::new(a.adjusted(op)), Box::new(b.adjusted(op))),
             Expr::Mul(a, b) => Expr::Mul(Box::new(a.adjusted(op)), Box::new(b.adjusted(op))),
             Expr::Div(a, b) => Expr::Div(Box::new(a.adjusted(op)), Box::new(b.adjusted(op))),
@@ -386,6 +439,7 @@ enum Tok {
     Str(String),
     Ident(String),
     CellRef(Ref),
+    Column(Ref),
     DateLit(i64),
     Op(char),
     Cmp(CmpOp),
@@ -442,14 +496,14 @@ fn lex(src: &str) -> Result<Vec<Tok>, String> {
                 i += 1;
             }
             '#' => {
-                if src[i..].starts_with("#REF!") {
+                if b[i..].starts_with(&['#', 'R', 'E', 'F', '!']) {
                     out.push(Tok::ErrRef);
                     i += 5;
                 } else {
                     return Err(format!("unexpected char '{c}'"));
                 }
             }
-            '+' | '-' | '*' | '/' | '%' => {
+            '+' | '-' | '*' | '/' | '%' | '&' => {
                 out.push(Tok::Op(c));
                 i += 1;
             }
@@ -481,9 +535,18 @@ fn lex(src: &str) -> Result<Vec<Tok>, String> {
             '"' => {
                 i += 1;
                 let mut s = String::new();
-                while i < b.len() && b[i] != '"' {
-                    s.push(b[i]);
-                    i += 1;
+                while i < b.len() {
+                    if b[i] == '"' {
+                        if b.get(i + 1) == Some(&'"') {
+                            s.push('"');
+                            i += 2;
+                        } else {
+                            break;
+                        }
+                    } else {
+                        s.push(b[i]);
+                        i += 1;
+                    }
                 }
                 if i >= b.len() {
                     return Err("unterminated string".into());
@@ -563,7 +626,7 @@ fn lex(src: &str) -> Result<Vec<Tok>, String> {
                     i += 1;
                 }
                 let start = i;
-                while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == '_') {
+                while i < b.len() && (b[i].is_ascii_alphanumeric() || matches!(b[i], '_' | '.')) {
                     i += 1;
                 }
                 let mut word: String = b[start..i].iter().collect();
@@ -590,6 +653,19 @@ fn lex(src: &str) -> Result<Vec<Tok>, String> {
                         cell: cr,
                         abs_col,
                         abs_row,
+                    }));
+                } else if !word.is_empty()
+                    && word.chars().all(|c| c.is_ascii_alphabetic())
+                    && !abs_row
+                    && (abs_col
+                        || b[i..].iter().find(|c| !c.is_whitespace()) == Some(&':')
+                        || out.last() == Some(&Tok::Colon))
+                {
+                    let cell = format!("{word}1").parse::<CellRef>()?;
+                    out.push(Tok::Column(Ref {
+                        cell,
+                        abs_col,
+                        abs_row: false,
                     }));
                 } else if abs_col || abs_row {
                     return Err(format!("bad anchored ref: ${word}"));
@@ -635,7 +711,7 @@ impl Parser {
     }
 
     fn parse_cmp(&mut self) -> Result<Expr, String> {
-        let left = self.parse_add()?;
+        let left = self.parse_concat()?;
         if let Some(Tok::Cmp(op)) = self.peek() {
             let op = *op;
             self.pos += 1;
@@ -643,11 +719,20 @@ impl Parser {
             // like Excel's trailing `=`
             let right = match self.peek() {
                 Some(Tok::Semi) | Some(Tok::RParen) | None => Expr::Empty,
-                _ => self.parse_add()?,
+                _ => self.parse_concat()?,
             };
             return Ok(Expr::Cmp(op, Box::new(left), Box::new(right)));
         }
         Ok(left)
+    }
+
+    fn parse_concat(&mut self) -> Result<Expr, String> {
+        let mut expr = self.parse_add()?;
+        while self.peek() == Some(&Tok::Op('&')) {
+            self.pos += 1;
+            expr = Expr::Concat(Box::new(expr), Box::new(self.parse_add()?));
+        }
+        Ok(expr)
     }
 
     fn parse_add(&mut self) -> Result<Expr, String> {
@@ -702,12 +787,23 @@ impl Parser {
         Ok(e)
     }
 
+    fn parse_columns(&mut self, sheet: Option<String>, a: Ref) -> Result<Expr, String> {
+        if self.next() != Some(Tok::Colon) {
+            return Err("expected ':' after column".into());
+        }
+        match self.next() {
+            Some(Tok::Column(b)) => Ok(Expr::ColumnRange(sheet, a, b)),
+            _ => Err("expected column after ':'".into()),
+        }
+    }
+
     fn parse_primary(&mut self) -> Result<Expr, String> {
         let tok = self.next().ok_or("unexpected end")?;
         match tok {
             Tok::Num(n) => Ok(Expr::Num(n)),
             Tok::Str(s) => Ok(Expr::Str(s)),
             Tok::DateLit(d) => Ok(Expr::DateLit(d)),
+            Tok::Column(a) => self.parse_columns(None, a),
             Tok::CellRef(cr) => {
                 // range?
                 if self.peek() == Some(&Tok::Colon) {
@@ -723,6 +819,7 @@ impl Parser {
             // `Sheet2!A1` / `Sheet2!A1:B2` — the `!` was consumed by the
             // lexer, so the sheet name arrives as a single token
             Tok::Sheet(name) => match self.next() {
+                Some(Tok::Column(a)) => self.parse_columns(Some(name), a),
                 Some(Tok::CellRef(cr)) => {
                     if self.peek() == Some(&Tok::Colon) {
                         self.pos += 1;

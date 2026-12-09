@@ -36,7 +36,8 @@ Grammar (case-insensitive keywords, refs):
 
 ```
 expr     := comparison
-compare  := additive ( ('='|'<>'|'<'|'<='|'>'|'>=') additive )?
+compare  := concat ( ('='|'<>'|'<'|'<='|'>'|'>=') concat )?
+concat   := additive ( '&' additive )*
 additive := multiplicative ( ('+'|'-') multiplicative )*
 mult     := unary ( ('*'|'/') unary )*
 unary    := '-' unary | primary
@@ -48,6 +49,7 @@ arg      := expr | range        (range := CELLREF ':' CELLREF)
 - Functions: `SUM`, `AVG`, `MIN`, `MAX`. Args: expressions and/or ranges.
 - Range aggregates iterate all cells in the rectangle; `Text`/empty ignored, `Bool`→1/0, `Date`→serial number, `Error` propagates.
 - Arithmetic: `Number`±`Number`; `Date + Number` → `Date`; `Date - Date` → `Number` (days); `Date - Number` → `Date`; everything else numeric-coercible or `#ERR!`. Division by zero → `#DIV/0!`.
+- Concatenation `&` returns Text by joining operand display strings (like `CONCAT`); errors propagate left-to-right. Left-associative, looser than arithmetic and tighter than comparison.
 - Comparisons yield `Bool`. `=`/`<>`, `<`,`<=`,`>`,`>=` on Number, Date, Bool, Text (lexicographic).
 - Unary minus on Number/Bool only.
 

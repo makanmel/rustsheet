@@ -4,10 +4,11 @@ use rustsheet::engine::Sheet;
 use rustsheet::find::{Search, next_hit};
 use rustsheet::formula::parse_formula;
 use rustsheet::model::{CellRef, Style, Value};
+use rustsheet::sort::sort_range;
 use rustsheet::undo::UndoStack;
 use std::path::PathBuf;
 
-const ROW_H: f32 = 24.0;
+const ROW_H: f32 = rustsheet::model::ROW_H_PX;
 const COL_W: f32 = rustsheet::model::COL_W_PX;
 const HEADER_H: f32 = 24.0;
 const HEADER_W: f32 = 60.0;
@@ -285,6 +286,114 @@ fn sheet_color_picker(ui: &mut egui::Ui, id: egui::Id, rgb: &mut [u8; 3]) -> boo
     changed
 }
 
+struct SortDialog {
+    range: (u32, u32, u32, u32),
+    key_offset: u32,
+    descending: bool,
+}
+
+#[derive(Clone, Copy)]
+struct RowResize {
+    row: u32,
+    original: f32,
+    height: f32,
+    origin_y: f32,
+    committed: bool,
+}
+
+struct RowLayout {
+    overrides: Vec<(u32, f32, f64)>,
+}
+
+impl RowLayout {
+    fn new(sheet: &Sheet, preview: Option<(u32, f32)>) -> Self {
+        let mut heights: Vec<_> = sheet
+            .row_heights()
+            .iter()
+            .filter(|(row, _)| **row < VISIBLE_ROWS)
+            .map(|(&row, &height)| (row, height))
+            .collect();
+        if let Some((row, height)) = preview.filter(|(row, _)| *row < VISIBLE_ROWS) {
+            heights.retain(|(r, _)| *r != row);
+            heights.push((row, height));
+        }
+        heights.sort_unstable_by_key(|(row, _)| *row);
+        let mut delta = 0.0;
+        let overrides = heights
+            .into_iter()
+            .map(|(row, height)| {
+                delta += (height - ROW_H) as f64;
+                (row, height, delta)
+            })
+            .collect();
+        Self { overrides }
+    }
+
+    fn top64(&self, row: u32) -> f64 {
+        let index = self.overrides.partition_point(|(r, _, _)| *r < row);
+        let extra = index
+            .checked_sub(1)
+            .map(|i| self.overrides[i].2)
+            .unwrap_or(0.0);
+        row as f64 * ROW_H as f64 + extra
+    }
+
+    fn top(&self, row: u32) -> f32 {
+        self.top64(row) as f32
+    }
+
+    fn height(&self, row: u32) -> f32 {
+        self.overrides
+            .binary_search_by_key(&row, |(r, _, _)| *r)
+            .map(|i| self.overrides[i].1)
+            .unwrap_or(ROW_H)
+    }
+
+    fn row_at(&self, y: f32) -> u32 {
+        if self.overrides.is_empty() {
+            return ((y.max(0.0) / ROW_H) as u32).min(VISIBLE_ROWS - 1);
+        }
+        let (mut lo, mut hi) = (0, VISIBLE_ROWS);
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if self.top64(mid + 1) <= y.max(0.0) as f64 {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        lo.min(VISIBLE_ROWS - 1)
+    }
+
+    fn visible(&self, offset: f32, height: f32) -> std::ops::Range<u32> {
+        let first = self.row_at(offset);
+        if height <= 0.0 {
+            return first..first;
+        }
+        let bottom = offset + height;
+        let last = self.row_at(bottom);
+        let end = if self.top(last) < bottom {
+            last + 1
+        } else {
+            last
+        };
+        first..end.min(VISIBLE_ROWS)
+    }
+
+    fn bottom_edge(&self, y: f32) -> Option<u32> {
+        let row = self.row_at(y);
+        [Some(row), row.checked_sub(1)]
+            .into_iter()
+            .flatten()
+            .filter(|r| (self.top(r + 1) - y).abs() < 4.0)
+            .min_by(|a, b| {
+                (self.top(a + 1) - y)
+                    .abs()
+                    .total_cmp(&(self.top(b + 1) - y).abs())
+            })
+    }
+}
+
 pub struct SheetApp {
     sheet: Sheet,
     undo: UndoStack,
@@ -313,6 +422,7 @@ pub struct SheetApp {
     /// column being resized: (index, width at drag start) — the start
     /// width becomes the undo record's `old` when the drag releases
     resize_col: Option<(usize, f32)>,
+    resize_row: Option<RowResize>,
     /// right-click popup over a header: (screen pos, row/col index, is_row)
     grid_menu: Option<(egui::Pos2, u32, bool)>,
     /// header drag-select: 0 none, 1 column headers, 2 row headers
@@ -378,6 +488,7 @@ pub struct SheetApp {
     find_dirty: bool,
     find_advance: bool,
     reveal_selection: bool,
+    sort_dialog: Option<SortDialog>,
 }
 
 /// What the last copy/cut put on the clipboard, so a paste back into
@@ -438,6 +549,7 @@ impl Default for SheetApp {
             col_widths: vec![COL_W; VISIBLE_COLS as usize],
             scroll: egui::Vec2::ZERO,
             resize_col: None,
+            resize_row: None,
             grid_menu: None,
             hdr_drag: 0,
             sb_drag: 0,
@@ -474,6 +586,7 @@ impl Default for SheetApp {
             find_dirty: true,
             find_advance: false,
             reveal_selection: false,
+            sort_dialog: None,
         }
     }
 }
@@ -909,7 +1022,12 @@ fn ref_spans(e: &rustsheet::formula::Expr, out: &mut Vec<(Option<String>, CellRe
             out.push((Some(s.clone()), lo, hi));
         }
         E::Neg(x) => ref_spans(x, out),
-        E::Add(a, b) | E::Sub(a, b) | E::Mul(a, b) | E::Div(a, b) | E::Cmp(_, a, b) => {
+        E::Add(a, b)
+        | E::Concat(a, b)
+        | E::Sub(a, b)
+        | E::Mul(a, b)
+        | E::Div(a, b)
+        | E::Cmp(_, a, b) => {
             ref_spans(a, out);
             ref_spans(b, out);
         }
@@ -1315,6 +1433,106 @@ impl SheetApp {
                     }
                 }
             }
+        }
+    }
+
+    fn resize_row_height(&mut self, ctx: &egui::Context, row: u32, height: f32) {
+        if self.busy || self.sheet.row_height(row) == height {
+            return;
+        }
+        self.run_job(
+            ctx.clone(),
+            "Resizing row...",
+            move |mut sheet, mut undo| {
+                undo.begin_batch();
+                let changed = undo.record_height(&mut sheet, row, height);
+                undo.end_batch();
+                JobDone {
+                    sheet: Some(sheet),
+                    undo: Some(undo),
+                    status: "Row resized".into(),
+                    file_path: None,
+                    dirty: changed.then_some(true),
+                    col_w: None,
+                    widths: None,
+                    book: None,
+                }
+            },
+        );
+    }
+
+    fn sort_selection(&mut self, ctx: &egui::Context, options: SortDialog) {
+        self.run_job(ctx.clone(), "Sorting...", move |mut sheet, mut undo| {
+            let changed = sort_range(
+                &mut sheet,
+                &mut undo,
+                options.range,
+                options.key_offset,
+                options.descending,
+            );
+            JobDone {
+                sheet: Some(sheet),
+                undo: Some(undo),
+                status: if changed {
+                    "Sorted range"
+                } else {
+                    "Range already sorted"
+                }
+                .into(),
+                file_path: None,
+                dirty: changed.then_some(true),
+                col_w: None,
+                widths: None,
+                book: None,
+            }
+        });
+    }
+
+    fn show_sort_dialog(&mut self, ctx: &egui::Context) {
+        let Some(mut options) = self.sort_dialog.take() else {
+            return;
+        };
+        let (c0, c1, r0, r1) = options.range;
+        let mut open = true;
+        let mut apply = false;
+        egui::Window::new("Sort range")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.label(format!(
+                    "{}:{}",
+                    CellRef { col: c0, row: r0 },
+                    CellRef { col: c1, row: r1 }
+                ));
+                ui.add_enabled_ui(!self.busy, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label("Sort by column");
+                        egui::ComboBox::from_id_salt("sort_column")
+                            .selected_text(CellRef::col_name(c0 + options.key_offset))
+                            .show_ui(ui, |ui| {
+                                for offset in 0..=c1 - c0 {
+                                    ui.selectable_value(
+                                        &mut options.key_offset,
+                                        offset,
+                                        CellRef::col_name(c0 + offset),
+                                    );
+                                }
+                            });
+                    });
+                    ui.horizontal(|ui| {
+                        ui.radio_value(&mut options.descending, false, "Ascending");
+                        ui.radio_value(&mut options.descending, true, "Descending");
+                    });
+                    ui.label("All selected rows are included (no header row).");
+                    apply = ui.button("Sort").clicked();
+                });
+            });
+        if apply {
+            self.sort_selection(ctx, options);
+        } else if open {
+            self.sort_dialog = Some(options);
         }
     }
 
@@ -1913,6 +2131,8 @@ impl SheetApp {
     /// cached values. Called whenever the workbook shape or the
     /// displayed sheet changes — parked sheets refresh on switch-in.
     fn sync_extern(&mut self) {
+        self.resize_row = None;
+        self.sort_dialog = None;
         self.find_dirty = true;
         let self_name = self.tabs[self.active_tab].name.clone();
         let others: Vec<(&str, &Sheet)> = self
@@ -2118,6 +2338,11 @@ impl eframe::App for SheetApp {
         // ---- global keys ----
         let ctrl = ctx.input(|i| i.modifiers.ctrl);
         let shift = ctx.input(|i| i.modifiers.shift);
+        if self.sort_dialog.is_some()
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
+            self.sort_dialog = None;
+        }
         if !self.busy && ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::F)) {
             if self.editing {
                 self.commit(ctx);
@@ -2135,6 +2360,7 @@ impl eframe::App for SheetApp {
         {
             self.close_find(ctx);
         } else if self.find_open
+            && self.sort_dialog.is_none()
             && !self.busy
             && !self.editing
             && !self.bar_focus
@@ -2591,6 +2817,20 @@ impl eframe::App for SheetApp {
                     self.undo.end_batch();
                     self.dirty = true;
                 }
+                if ui
+                    .add_enabled(
+                        self.is_range() && !self.busy && !self.editing && !self.bar_focus,
+                        egui::Button::new("Sort..."),
+                    )
+                    .on_hover_text("Sort rows within the selected range")
+                    .clicked()
+                {
+                    self.sort_dialog = Some(SortDialog {
+                        range: self.sel_range(),
+                        key_offset: 0,
+                        descending: false,
+                    });
+                }
                 // help button pinned to the right edge of the toolbar
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui
@@ -2756,10 +2996,42 @@ impl eframe::App for SheetApp {
 
         // ---- grid ----
         egui::CentralPanel::default().show(ctx, |ui| {
+            if let Some(mut resize) = self.resize_row {
+                if resize.committed {
+                    if !self.busy {
+                        self.resize_row = None;
+                    }
+                } else if self.busy || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    self.resize_row = None;
+                    self.suppress_click = true;
+                } else if ui.input(|i| i.pointer.primary_down()) {
+                    if let Some(p) = ui.input(|i| i.pointer.latest_pos()) {
+                        resize.height = (resize.original + p.y - resize.origin_y)
+                            .clamp(16.0, rustsheet::model::MAX_ROW_H_PX);
+                        self.resize_row = Some(resize);
+                    }
+                    ctx.set_cursor_icon(egui::CursorIcon::ResizeVertical);
+                } else {
+                    if let Some(p) = ui.input(|i| i.pointer.latest_pos()) {
+                        resize.height = (resize.original + p.y - resize.origin_y)
+                            .clamp(16.0, rustsheet::model::MAX_ROW_H_PX);
+                    }
+                    resize.committed = true;
+                    self.resize_row = Some(resize);
+                    self.suppress_click = true;
+                    self.resize_row_height(ctx, resize.row, resize.height);
+                }
+            }
+            let rows = RowLayout::new(&self.sheet, self.resize_row.map(|r| (r.row, r.height)));
             // keyboard nav + edit triggers when grid focused conceptually.
             // wants_keyboard_input gates it: typing in the formula bar or a
             // color-popup RGB field must not reach the grid.
-            if !self.busy && !self.editing && !ctx.wants_keyboard_input() {
+            if !self.busy
+                && !self.editing
+                && self.sort_dialog.is_none()
+                && self.resize_row.is_none()
+                && !ctx.wants_keyboard_input()
+            {
                 let shift_held = ui.input(|i| i.modifiers.shift);
                 if ui.input(|i| i.key_pressed(egui::Key::ArrowDown)) {
                     if shift_held {
@@ -2941,7 +3213,7 @@ impl eframe::App for SheetApp {
                 }
                 // Home / End / PageUp / PageDown (+Ctrl variants);
                 // Shift extends the selection instead of collapsing it
-                let page = ((self.area.height() - HEADER_H) / ROW_H).max(1.0) as u32;
+                let page = (self.area.height() - HEADER_H).max(1.0);
                 let go = |app: &mut Self, col: u32, row: u32| {
                     if ui.input(|i| i.modifiers.shift) {
                         app.extend_sel(col, row);
@@ -2965,7 +3237,9 @@ impl eframe::App for SheetApp {
                     let row = if ctrl {
                         VISIBLE_ROWS - 1
                     } else {
-                        self.selected.row.saturating_add(page)
+                        rows.row_at(rows.top(self.selected.row) + page)
+                            .max(self.selected.row.saturating_add(1))
+                            .min(VISIBLE_ROWS - 1)
                     };
                     go(self, self.selected.col, row);
                 }
@@ -2973,7 +3247,8 @@ impl eframe::App for SheetApp {
                     let row = if ctrl {
                         0
                     } else {
-                        self.selected.row.saturating_sub(page)
+                        rows.row_at(rows.top(self.selected.row) - page)
+                            .min(self.selected.row.saturating_sub(1))
                     };
                     go(self, self.selected.col, row);
                 }
@@ -3004,7 +3279,7 @@ impl eframe::App for SheetApp {
                 col_x.push(col_x[c] + self.col_widths[c]);
             }
             let content_w = *col_x.last().unwrap();
-            let content_h = HEADER_H + VISIBLE_ROWS as f32 * ROW_H;
+            let content_h = HEADER_H + rows.top(VISIBLE_ROWS);
 
             // grid occupies all remaining space; scrollbars get reserved
             // strips on the right and bottom — cells never paint under them
@@ -3048,12 +3323,12 @@ impl eframe::App for SheetApp {
                 } else if sel_x1 > vis_x1 {
                     self.scroll.x += sel_x1 - vis_x1;
                 }
-                let sel_y0 = HEADER_H + self.selected.row as f32 * ROW_H;
-                let sel_y1 = sel_y0 + ROW_H;
+                let sel_y0 = HEADER_H + rows.top(self.selected.row);
+                let sel_y1 = HEADER_H + rows.top(self.selected.row + 1);
                 let vis_y0 = self.scroll.y + HEADER_H;
                 let vis_y1 = self.scroll.y + grid.height();
-                if sel_y0 < vis_y0 {
-                    self.scroll.y -= vis_y0 - sel_y0;
+                if sel_y0 < vis_y0 || sel_y1 - sel_y0 > grid.height() - HEADER_H {
+                    self.scroll.y = (sel_y0 - HEADER_H).max(0.0);
                 } else if sel_y1 > vis_y1 {
                     self.scroll.y += sel_y1 - vis_y1;
                 }
@@ -3145,13 +3420,16 @@ impl eframe::App for SheetApp {
             // use the press origin, not the current pointer: by the time
             // the drag threshold is crossed the pointer has already moved
             // away from the boundary it grabbed
-            if resp.drag_started() {
-                if let Some(p) = ui.input(|i| i.pointer.press_origin()) {
+            if resp.drag_started() && !self.busy {
+                if let Some(p) = ui
+                    .input(|i| i.pointer.press_origin())
+                    .filter(|p| grid.contains(*p))
+                {
                     // screen-space ly for the fixed header region;
                     // content-space (with scroll) only for the row index
                     let ly = p.y - area.top();
                     let lx = p.x - area.left() + off.x;
-                    if ly < HEADER_H && lx > HEADER_W {
+                    if p.y < area.top() + HEADER_H && p.x > area.left() + HEADER_W {
                         // only an actual boundary drag resizes — a drag
                         // starting mid-header selects the column instead
                         let edge = (0..ncols).find(|&c| (col_x[c + 1] - lx).abs() < 4.0);
@@ -3169,18 +3447,33 @@ impl eframe::App for SheetApp {
                             self.extend_sel(c as u32, 0);
                             self.last_sel = self.selected;
                         }
-                    } else if lx <= HEADER_W && ly > HEADER_H {
-                        let r = ((ly - HEADER_H + off.y) / ROW_H).max(0.0) as u32;
-                        if self.editing {
-                            self.commit(ctx);
+                    } else if p.x <= area.left() + HEADER_W && p.y > area.top() + HEADER_H {
+                        let y = ly - HEADER_H + off.y;
+                        if let Some(row) = rows.bottom_edge(y) {
+                            if !self.busy && !self.editing && !self.bar_focus {
+                                let height = self.sheet.row_height(row);
+                                self.resize_row = Some(RowResize {
+                                    row,
+                                    original: height,
+                                    height,
+                                    origin_y: p.y,
+                                    committed: false,
+                                });
+                                ctx.set_cursor_icon(egui::CursorIcon::ResizeVertical);
+                            }
+                        } else {
+                            let r = rows.row_at(y);
+                            if self.editing {
+                                self.commit(ctx);
+                            }
+                            self.hdr_drag = 2;
+                            self.sel_anchor = CellRef {
+                                col: VISIBLE_COLS - 1,
+                                row: r,
+                            };
+                            self.extend_sel(0, r);
+                            self.last_sel = self.selected;
                         }
-                        self.hdr_drag = 2;
-                        self.sel_anchor = CellRef {
-                            col: VISIBLE_COLS - 1,
-                            row: r,
-                        };
-                        self.extend_sel(0, r);
-                        self.last_sel = self.selected;
                     }
                 }
             }
@@ -3196,7 +3489,7 @@ impl eframe::App for SheetApp {
                                 self.extend_sel(c as u32, 0);
                             }
                         } else {
-                            let r = ((ly - HEADER_H) / ROW_H).max(0.0) as u32;
+                            let r = rows.row_at(ly - HEADER_H);
                             self.extend_sel(0, r);
                         }
                     }
@@ -3224,11 +3517,8 @@ impl eframe::App for SheetApp {
                 let sc = self.selected.col as usize;
                 if sc < ncols {
                     egui::Rect::from_min_max(
-                        to_screen(col_x[sc], HEADER_H + self.selected.row as f32 * ROW_H),
-                        to_screen(
-                            col_x[sc + 1],
-                            HEADER_H + (self.selected.row + 1) as f32 * ROW_H,
-                        ),
+                        to_screen(col_x[sc], HEADER_H + rows.top(self.selected.row)),
+                        to_screen(col_x[sc + 1], HEADER_H + rows.top(self.selected.row + 1)),
                     )
                 } else {
                     egui::Rect::NOTHING
@@ -3242,7 +3532,7 @@ impl eframe::App for SheetApp {
             } else {
                 egui::Rect::NOTHING
             };
-            if resp.drag_started() && self.fill_drag.is_none() {
+            if resp.drag_started() && self.fill_drag.is_none() && self.resize_row.is_none() {
                 if let Some(p) = ui.input(|i| i.pointer.press_origin()) {
                     if handle_rect.contains(p) {
                         self.fill_drag = Some((self.selected, self.selected));
@@ -3254,12 +3544,12 @@ impl eframe::App for SheetApp {
                     if let Some(p) = pointer_pos {
                         let lx = p.x - area.left() + off.x;
                         let ly = p.y - area.top() + off.y;
-                        if lx > HEADER_W && ly > HEADER_H {
+                        if p.x > area.left() + HEADER_W && p.y > area.top() + HEADER_H {
                             let c = (0..ncols)
                                 .find(|&c| lx < col_x[c + 1])
                                 .unwrap_or(anchor.col as usize)
                                 as u32;
-                            let r = ((ly - HEADER_H) / ROW_H).max(0.0) as u32;
+                            let r = rows.row_at(ly - HEADER_H);
                             self.fill_drag = Some((anchor, CellRef { col: c, row: r }));
                         }
                     }
@@ -3269,11 +3559,8 @@ impl eframe::App for SheetApp {
                         let (r0, r1) = (a.row.min(t.row), a.row.max(t.row));
                         if (c0 as usize) < ncols && (c1 as usize) < ncols {
                             let prev = egui::Rect::from_min_max(
-                                to_screen(col_x[c0 as usize], HEADER_H + r0 as f32 * ROW_H),
-                                to_screen(
-                                    col_x[c1 as usize + 1],
-                                    HEADER_H + (r1 + 1) as f32 * ROW_H,
-                                ),
+                                to_screen(col_x[c0 as usize], HEADER_H + rows.top(r0)),
+                                to_screen(col_x[c1 as usize + 1], HEADER_H + rows.top(r1 + 1)),
                             );
                             painter.rect_stroke(
                                 prev,
@@ -3297,16 +3584,17 @@ impl eframe::App for SheetApp {
                 if let Some(p) = ui.input(|i| i.pointer.press_origin()) {
                     let lx = p.x - area.left() + off.x;
                     let ly = p.y - area.top() + off.y;
-                    if lx > HEADER_W
-                        && ly > HEADER_H
+                    if p.x > area.left() + HEADER_W
+                        && p.y > area.top() + HEADER_H
                         && self.resize_col.is_none()
+                        && self.resize_row.is_none()
                         && !vtrack.contains(p)
                         && !htrack.contains(p)
                     {
                         if let Some(c) = (0..ncols).find(|&c| lx < col_x[c + 1]) {
                             let cell = CellRef {
                                 col: c as u32,
-                                row: ((ly - HEADER_H) / ROW_H).max(0.0) as u32,
+                                row: rows.row_at(ly - HEADER_H),
                             };
                             if self.editing {
                                 self.commit(ctx);
@@ -3322,12 +3610,9 @@ impl eframe::App for SheetApp {
                     if let Some(p) = pointer_pos {
                         let lx = p.x - area.left() + off.x;
                         let ly = p.y - area.top() + off.y;
-                        if lx > HEADER_W && ly > HEADER_H {
+                        if p.x > area.left() + HEADER_W && p.y > area.top() + HEADER_H {
                             if let Some(c) = (0..ncols).find(|&c| lx < col_x[c + 1]) {
-                                self.extend_sel(
-                                    c as u32,
-                                    ((ly - HEADER_H) / ROW_H).max(0.0) as u32,
-                                );
+                                self.extend_sel(c as u32, rows.row_at(ly - HEADER_H));
                             }
                         }
                     }
@@ -3339,15 +3624,25 @@ impl eframe::App for SheetApp {
                 }
             }
             // hover cursor on header edges
-            if resp.hovered() && self.resize_col.is_none() {
+            if resp.hovered()
+                && self.resize_col.is_none()
+                && self.resize_row.is_none()
+                && !self.busy
+            {
                 if let Some(p) = ui.input(|i| i.pointer.hover_pos()) {
                     let ly = p.y - area.top();
                     let lx = p.x - area.left() + off.x;
-                    if ly < HEADER_H && lx > HEADER_W {
+                    if p.y < area.top() + HEADER_H && p.x > area.left() + HEADER_W {
                         let near_edge = (0..ncols).any(|c| (col_x[c + 1] - lx).abs() < 4.0);
                         if near_edge {
                             ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeColumn);
                         }
+                    } else if p.x <= area.left() + HEADER_W
+                        && p.y > area.top() + HEADER_H
+                        && p.y < grid.bottom()
+                        && rows.bottom_edge(ly - HEADER_H + off.y).is_some()
+                    {
+                        ctx.set_cursor_icon(egui::CursorIcon::ResizeVertical);
                     }
                 }
             }
@@ -3362,15 +3657,15 @@ impl eframe::App for SheetApp {
             let last_col = ((0..ncols)
                 .find(|&c| col_x[c] >= off.x + grid.width())
                 .unwrap_or(ncols)) as u32;
-            let first_row = ((off.y - HEADER_H).max(0.0) / ROW_H) as u32;
-            let last_row = (((off.y + grid.height() - HEADER_H).max(0.0) / ROW_H).ceil() as u32)
-                .min(VISIBLE_ROWS);
+            let visible_rows = rows.visible(off.y, (grid.height() - HEADER_H).max(0.0));
+            let first_row = visible_rows.start;
+            let last_row = visible_rows.end;
             for row in first_row..last_row {
                 for col in first_col..last_col.min(VISIBLE_COLS) {
                     let c = col as usize;
                     let rect = egui::Rect::from_min_size(
-                        to_screen(col_x[c], HEADER_H + row as f32 * ROW_H),
-                        egui::vec2(col_x[c + 1] - col_x[c], ROW_H),
+                        to_screen(col_x[c], HEADER_H + rows.top(row)),
+                        egui::vec2(col_x[c + 1] - col_x[c], rows.height(row)),
                     );
                     let cr = CellRef { col, row };
                     let is_sel = cr == self.selected;
@@ -3540,7 +3835,7 @@ impl eframe::App for SheetApp {
             // every shared edge making them look 2px/darker)
             let grid_color = egui::Color32::from_gray(217);
             for row in first_row..=last_row.min(VISIBLE_ROWS) {
-                let y = to_screen(0.0, HEADER_H + row as f32 * ROW_H).y;
+                let y = to_screen(0.0, HEADER_H + rows.top(row)).y;
                 let a = egui::pos2(area.left() + HEADER_W, y);
                 let b = egui::pos2(area.right(), y);
                 cell_p.line_segment([a, b], egui::Stroke::new(1.0, grid_color));
@@ -3558,8 +3853,8 @@ impl eframe::App for SheetApp {
                 let (c0, c1, r0, r1) = self.sel_range();
                 if (c1 as usize) < ncols {
                     let frame = egui::Rect::from_min_max(
-                        to_screen(col_x[c0 as usize], HEADER_H + r0 as f32 * ROW_H),
-                        to_screen(col_x[c1 as usize + 1], HEADER_H + (r1 + 1) as f32 * ROW_H),
+                        to_screen(col_x[c0 as usize], HEADER_H + rows.top(r0)),
+                        to_screen(col_x[c1 as usize + 1], HEADER_H + rows.top(r1 + 1)),
                     );
                     cell_p.rect_stroke(
                         frame,
@@ -3600,11 +3895,8 @@ impl eframe::App for SheetApp {
                             continue;
                         }
                         let r = egui::Rect::from_min_max(
-                            to_screen(col_x[lo.col as usize], HEADER_H + lo.row as f32 * ROW_H),
-                            to_screen(
-                                col_x[hi.col as usize + 1],
-                                HEADER_H + (hi.row + 1) as f32 * ROW_H,
-                            ),
+                            to_screen(col_x[lo.col as usize], HEADER_H + rows.top(lo.row)),
+                            to_screen(col_x[hi.col as usize + 1], HEADER_H + rows.top(hi.row + 1)),
                         );
                         cell_p.rect_stroke(
                             r,
@@ -3623,14 +3915,15 @@ impl eframe::App for SheetApp {
                 } else if let Some(p) = resp.interact_pointer_pos() {
                     let lx = p.x - area.left() + off.x;
                     let ly = p.y - area.top() + off.y;
-                    if lx > HEADER_W
-                        && ly > HEADER_H
+                    if p.x > area.left() + HEADER_W
+                        && p.y > area.top() + HEADER_H
                         && self.resize_col.is_none()
+                        && self.resize_row.is_none()
                         && !vtrack.contains(p)
                         && !htrack.contains(p)
                     {
                         let col = (0..ncols).find(|&c| lx < col_x[c + 1]);
-                        let row = ((ly - HEADER_H) / ROW_H) as u32;
+                        let row = rows.row_at(ly - HEADER_H);
                         if let Some(c) = col {
                             let col = c as u32;
                             if self.editing {
@@ -3647,8 +3940,11 @@ impl eframe::App for SheetApp {
                     }
                     // header clicks select the whole row / column; the
                     // corner cell selects everything
-                    else if ly > HEADER_H && lx <= HEADER_W && !htrack.contains(p) {
-                        let row = ((ly - HEADER_H) / ROW_H).max(0.0) as u32;
+                    else if p.y > area.top() + HEADER_H
+                        && p.x <= area.left() + HEADER_W
+                        && !htrack.contains(p)
+                    {
+                        let row = rows.row_at(ly - HEADER_H);
                         if self.editing {
                             self.commit(ctx);
                         }
@@ -3661,7 +3957,7 @@ impl eframe::App for SheetApp {
                         };
                         self.extend_sel(0, row);
                         self.last_sel = self.selected;
-                    } else if ly <= HEADER_H && lx > HEADER_W {
+                    } else if p.y <= area.top() + HEADER_H && p.x > area.left() + HEADER_W {
                         if let Some(c) = (0..ncols).find(|&c| lx < col_x[c + 1]) {
                             if self.editing {
                                 self.commit(ctx);
@@ -3673,7 +3969,7 @@ impl eframe::App for SheetApp {
                             self.extend_sel(c as u32, 0);
                             self.last_sel = self.selected;
                         }
-                    } else if ly <= HEADER_H && lx <= HEADER_W {
+                    } else if p.y <= area.top() + HEADER_H && p.x <= area.left() + HEADER_W {
                         if self.editing {
                             self.commit(ctx);
                         }
@@ -3696,12 +3992,13 @@ impl eframe::App for SheetApp {
                 {
                     let lx = p.x - area.left() + off.x;
                     let ly = p.y - area.top() + off.y;
-                    self.grid_menu = if ly < HEADER_H && lx > HEADER_W {
+                    self.grid_menu = if p.y < area.top() + HEADER_H && p.x > area.left() + HEADER_W
+                    {
                         (0..ncols)
                             .find(|&c| lx < col_x[c + 1])
                             .map(|c| (p, c as u32, false))
-                    } else if ly > HEADER_H && lx <= HEADER_W {
-                        let row = ((ly - HEADER_H) / ROW_H).max(0.0) as u32;
+                    } else if p.y > area.top() + HEADER_H && p.x <= area.left() + HEADER_W {
+                        let row = rows.row_at(ly - HEADER_H);
                         Some((p, row, true))
                     } else {
                         None
@@ -3757,18 +4054,18 @@ impl eframe::App for SheetApp {
                 if let Some(p) = resp.interact_pointer_pos() {
                     let lx = p.x - area.left() + off.x;
                     let sly = p.y - area.top();
-                    if sly < HEADER_H {
+                    if p.y < area.top() + HEADER_H {
                         // double-click a column boundary in the header -> auto-fit
-                        if lx > HEADER_W {
+                        if p.x > area.left() + HEADER_W {
                             if let Some(c) = (0..ncols).find(|&c| (col_x[c + 1] - lx).abs() < 4.0) {
                                 self.autofit_col(ctx, c);
                             }
                         }
                     } else {
                         let ly = sly + off.y;
-                        if lx > HEADER_W && ly > HEADER_H {
+                        if p.x > area.left() + HEADER_W && p.y > area.top() + HEADER_H {
                             let col = (0..ncols).find(|&c| lx < col_x[c + 1]);
-                            let row = ((ly - HEADER_H) / ROW_H) as u32;
+                            let row = rows.row_at(ly - HEADER_H);
                             if let Some(c) = col {
                                 self.select(c as u32, row);
                                 self.start_edit(None);
@@ -3813,16 +4110,17 @@ impl eframe::App for SheetApp {
             }
 
             // row headers
-            for row in 0..VISIBLE_ROWS {
-                let y = area.top() + HEADER_H + row as f32 * ROW_H - off.y;
-                if y + ROW_H < area.top() + HEADER_H || y > grid.bottom() {
-                    continue;
-                }
+            let row_p = painter.with_clip_rect(egui::Rect::from_min_max(
+                egui::pos2(area.left(), area.top() + HEADER_H),
+                egui::pos2(area.left() + HEADER_W, grid.bottom()),
+            ));
+            for row in first_row..last_row {
+                let y = area.top() + HEADER_H + rows.top(row) - off.y;
                 let r = egui::Rect::from_min_size(
                     egui::pos2(area.left(), y),
-                    egui::vec2(HEADER_W, ROW_H),
+                    egui::vec2(HEADER_W, rows.height(row)),
                 );
-                painter.rect_filled(
+                row_p.rect_filled(
                     r,
                     0.0,
                     if row == self.selected.row {
@@ -3831,14 +4129,14 @@ impl eframe::App for SheetApp {
                         hdr_bg
                     },
                 );
-                painter.with_clip_rect(r).text(
+                row_p.with_clip_rect(r).text(
                     r.center(),
                     egui::Align2::CENTER_CENTER,
                     format!("{}", row + 1),
                     self.header_font(),
                     hdr_fg,
                 );
-                painter.rect_stroke(r, 0.0, hdr_line, egui::StrokeKind::Inside);
+                row_p.rect_stroke(r, 0.0, hdr_line, egui::StrokeKind::Inside);
             }
 
             // corner box
@@ -3863,6 +4161,8 @@ impl eframe::App for SheetApp {
             }
             let _ = grid_id;
         });
+
+        self.show_sort_dialog(ctx);
 
         // ---- help / about modal ----
         if self.show_help {
@@ -3889,22 +4189,25 @@ impl eframe::App for SheetApp {
                     ui.add_space(8.0);
                     ui.label(egui::RichText::new("Recent changes").strong());
                     for line in [
+                        "Row heights: drag a row header's bottom edge;",
+                        "heights round-trip through .xlsx",
+                        "Sort a range: stable row sort by a chosen",
+                        "column, ascending or descending",
+                        "New functions: IFERROR, ISERROR, MATCH,",
+                        "ISBLANK, ROUNDUP, ROUNDDOWN, INT,",
+                        "CEILING, FLOOR",
+                        "Whole-column refs (A:D, 'Sheet'!$B:$D) work",
+                        "in MATCH, VLOOKUP, SUMIF and aggregates",
+                        "Join text with & or CONCAT: =A1&\"*\"",
+                        "Arithmetic binds before &, comparisons after it",
+                        "Google Sheets exports: IFERROR wrappers,",
+                        "escaped quotes and ARRAYFORMULA(ISBLANK(..))",
+                        "patterns now evaluate instead of erroring",
                         "Ctrl+F find & replace: next/prev wraps, replace",
                         "one/all — matches inside formula source too",
                         "Fixed xlsx load losing <> and quotes from",
                         "Google Sheets files; TEXT handles yyyy-mm",
                         "and other yy/mm/dd codes directly",
-                        "New functions: MEDIAN, VLOOKUP, HLOOKUP, TEXT,",
-                        "LEFT/RIGHT/MID, NOW, CONCAT, SUMIF/COUNTIF,",
-                        "TODAY/YEAR/MONTH/DAY",
-                        "Multi-tab workbooks — + adds a sheet, double-click",
-                        "a tab renames it; sheets save in one .xlsx",
-                        "Cross-sheet references: Sheet2!A1, 'My Sheet'!A1,",
-                        "2022!B367:2022!B372 — works in ranges and functions",
-                        "Colored outlines mark referenced cells while",
-                        "editing a formula; F4 cycles $ anchors",
-                        "Format dropdown: currencies, free-text codes,",
-                        "and .0+/.0- decimal stepper buttons",
                     ] {
                         ui.label(format!("• {line}"));
                     }
@@ -4076,6 +4379,118 @@ mod find_tests {
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
         assert!(!app.busy, "worker did not finish");
+    }
+
+    #[test]
+    fn row_layout_skips_tall_rows_and_uses_preview_without_mutating_sheet() {
+        let mut sheet = Sheet::new();
+        sheet.set_row_height(1, 120.0);
+        let rows = RowLayout::new(&sheet, None);
+        assert_eq!(rows.top(0), 0.0);
+        assert_eq!(rows.top(1), 24.0);
+        assert_eq!(rows.top(2), 144.0);
+        assert_eq!(rows.row_at(23.9), 0);
+        assert_eq!(rows.row_at(24.0), 1);
+        assert_eq!(rows.row_at(143.9), 1);
+        assert_eq!(rows.row_at(144.0), 2);
+        assert_eq!(rows.visible(48.0, 60.0), 1..2);
+        assert_eq!(rows.visible(144.0, 24.0), 2..3);
+        assert_eq!(rows.visible(136.0, 40.0), 1..4);
+        assert_eq!(rows.bottom_edge(142.0), Some(1));
+        assert_eq!(rows.bottom_edge(145.0), Some(1));
+        assert_eq!(rows.bottom_edge(148.0), None);
+        let preview = RowLayout::new(&sheet, Some((1, 200.0)));
+        assert_eq!(preview.top(2), 224.0);
+        assert_eq!(preview.height(1), 200.0);
+        assert_eq!(sheet.row_height(1), 120.0);
+        let uniform = RowLayout::new(&Sheet::new(), None);
+        assert_eq!(uniform.row_at(2400.0), 100);
+        assert_eq!(uniform.visible(48.0, 48.0), 2..4);
+        assert_eq!(uniform.row_at(f32::MAX), VISIBLE_ROWS - 1);
+    }
+
+    #[test]
+    fn row_layout_sparse_prefix_matches_a_cumulative_scan() {
+        let mut sheet = Sheet::new();
+        for (row, height) in [(1, 120.0), (5, 18.5), (9, 500.0), (99, 40.0)] {
+            sheet.set_row_height(row, height);
+        }
+        let layout = RowLayout::new(&sheet, None);
+        let mut top = 0.0;
+        for row in 0..200 {
+            assert_eq!(layout.top(row), top);
+            assert_eq!(layout.row_at(top + sheet.row_height(row) / 2.0), row);
+            top += sheet.row_height(row);
+        }
+        assert_eq!(layout.overrides.len(), 4);
+        let distant = 900_000;
+        assert_eq!(layout.row_at(layout.top(distant) + 8.0), distant);
+    }
+
+    #[test]
+    fn resize_row_worker_is_one_undo_step_and_survives_tab_switches() {
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::default();
+        app.resize_row_height(&ctx, 7, 88.5);
+        finish_job(&mut app, &ctx);
+        assert!(app.dirty);
+        assert_eq!(app.sheet.row_height(7), 88.5);
+        assert_eq!(app.undo.undo_desc().as_deref(), Some("height of row 8"));
+        app.apply_undo(&ctx, false);
+        finish_job(&mut app, &ctx);
+        assert_eq!(app.sheet.row_height(7), ROW_H);
+        assert!(!app.undo.can_undo());
+        app.apply_undo(&ctx, true);
+        finish_job(&mut app, &ctx);
+        assert_eq!(app.sheet.row_height(7), 88.5);
+        app.add_tab(&ctx);
+        assert_eq!(app.sheet.row_height(7), ROW_H);
+        app.switch_tab(&ctx, 0);
+        assert_eq!(app.sheet.row_height(7), 88.5);
+        app.resize_row_height(&ctx, 7, 88.5);
+        assert!(!app.busy);
+    }
+
+    #[test]
+    fn concat_keeps_outlines_anchor_cycling_and_copy_fill_working() {
+        let expr = parse_formula(r#"A1&"D4"&B2+C3"#).unwrap();
+        let mut spans = Vec::new();
+        ref_spans(&expr, &mut spans);
+        assert_eq!(spans.len(), 3);
+        for (span, cell) in spans.iter().zip(["A1", "B2", "C3"]) {
+            let cell: CellRef = cell.parse().unwrap();
+            assert_eq!(span, &(None, cell, cell));
+        }
+        let mut formula = "=A1&B2".to_string();
+        assert!(cycle_ref_anchor(&mut formula, 6).is_some());
+        assert_eq!(formula, "=A1&$B$2");
+        assert_eq!(shift_raw(r#"=A1&"*""#, 1, 1), r#"=(B2&"*")"#);
+        assert_eq!(fill_raw(r#"=A1&"*""#, 1, 1), r#"=(B2&"*")"#);
+    }
+
+    #[test]
+    fn sort_worker_marks_dirty_refreshes_bar_and_undo_restores() {
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::default();
+        app.sheet.set_raw(&CellRef { col: 0, row: 0 }, "2");
+        app.sheet.set_raw(&CellRef { col: 0, row: 1 }, "1");
+        app.extend_sel(0, 1);
+        app.sort_selection(
+            &ctx,
+            SortDialog {
+                range: app.sel_range(),
+                key_offset: 0,
+                descending: false,
+            },
+        );
+        finish_job(&mut app, &ctx);
+        assert!(app.dirty);
+        assert_eq!(app.bar_buf, "2");
+        assert_eq!(app.sheet.raw(&CellRef { col: 0, row: 0 }), "1");
+        app.apply_undo(&ctx, false);
+        finish_job(&mut app, &ctx);
+        assert_eq!(app.sheet.raw(&CellRef { col: 0, row: 0 }), "2");
+        assert!(!app.undo.can_undo());
     }
 
     #[test]

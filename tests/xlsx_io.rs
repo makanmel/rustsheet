@@ -225,3 +225,115 @@ fn google_sheets_entity_encoded_formula_load() {
     assert_eq!(loaded.value(&r("B3")).display(), "a & b");
     assert_eq!(loaded.raw(&r("C1")), "a & \"quoted\" b");
 }
+
+#[test]
+fn google_sheets_dummy_wrapper_with_escaped_quotes_round_trip() {
+    let formula = r###"=IFERROR(__xludf.DUMMYFUNCTION("IF(B2<>"""", VLOOKUP(B2, QUERY('Поставка'!$A:$D,""SELECT B, MAX(A), MAX(D) WHERE A <= date '"" & TEXT(A2, ""yyyy-mm-dd"") & ""' GROUP BY B""), 3, FALSE), """")");1380.0)"###;
+    let mut sheet = Sheet::new();
+    sheet.set_raw(&r("A1"), formula);
+    assert_eq!(sheet.value(&r("A1")).display(), "1380");
+    let expr = rustsheet::formula::parse_formula(&formula[1..]).unwrap();
+    assert_eq!(
+        rustsheet::formula::parse_formula(&expr.to_source()).unwrap(),
+        expr
+    );
+    let path = std::env::temp_dir().join(format!(
+        "rustsheet_escaped_dummy_{}.xlsx",
+        std::process::id()
+    ));
+    xlsx_io::save_file(&path, &[("S", &sheet, &[])]).unwrap();
+    let book = xlsx_io::load_file(&path).unwrap();
+    std::fs::remove_file(path).unwrap();
+    let loaded = &book[0].1;
+    assert_eq!(loaded.raw(&r("A1")), formula);
+    assert_eq!(loaded.value(&r("A1")).display(), "1380");
+}
+
+#[test]
+fn match_arrayformula_and_whole_column_refs_round_trip() {
+    let formula = "=IFERROR(MATCH(L123;$A:$A;0);MATCH(TRUE;ARRAYFORMULA(ISBLANK(A1:A10511));0))";
+    let mut sheet = Sheet::new();
+    sheet.set_raw(&r("A1"), "header");
+    sheet.set_raw(&r("A2"), "found");
+    sheet.set_raw(&r("L123"), "missing");
+    sheet.set_raw(&r("M123"), formula);
+    assert_eq!(sheet.value(&r("M123")).display(), "3");
+    let path =
+        std::env::temp_dir().join(format!("rustsheet_match_array_{}.xlsx", std::process::id()));
+    xlsx_io::save_file(&path, &[("S", &sheet, &[])]).unwrap();
+    let mut book = xlsx_io::load_file(&path).unwrap();
+    std::fs::remove_file(path).unwrap();
+    let loaded = &mut book[0].1;
+    assert_eq!(loaded.raw(&r("M123")), formula);
+    assert_eq!(loaded.value(&r("M123")).display(), "3");
+    loaded.set_raw(&r("L123"), "found");
+    assert_eq!(loaded.value(&r("M123")).display(), "2");
+}
+
+#[test]
+fn xlsx_row_heights_round_trip_points_custom_flags_and_empty_rows() {
+    let mut first = Sheet::new();
+    first.set_raw(&r("A1"), "10");
+    first.set_row_height(0, 72.5);
+    first.set_row_height(4999, 48.0);
+    let mut second = Sheet::new();
+    second.set_row_height(2, 19.5);
+    let path =
+        std::env::temp_dir().join(format!("rustsheet_row_heights_{}.xlsx", std::process::id()));
+    xlsx_io::save_file(&path, &[("First", &first, &[]), ("Second", &second, &[])]).unwrap();
+    let mut archive = zip::ZipArchive::new(Cursor::new(std::fs::read(&path).unwrap())).unwrap();
+    let mut xml = String::new();
+    archive
+        .by_name("xl/worksheets/sheet1.xml")
+        .unwrap()
+        .read_to_string(&mut xml)
+        .unwrap();
+    assert!(xml.contains("customHeight=\"1\""));
+    assert!(xml.contains("ht=\"54.75\""), "{xml}");
+    assert!(xml.contains("ht=\"36\""), "{xml}");
+    let book = xlsx_io::load_file(&path).unwrap();
+    std::fs::remove_file(path).unwrap();
+    assert!((book[0].1.row_height(0) - 72.5).abs() <= 0.5);
+    assert!((book[0].1.row_height(4999) - 48.0).abs() < 0.001);
+    assert!((book[1].1.row_height(2) - 19.5).abs() <= 0.5);
+    assert_eq!(book[0].1.row_height(2), rustsheet::model::ROW_H_PX);
+    assert_eq!(book[1].1.row_height(0), rustsheet::model::ROW_H_PX);
+    assert_eq!(book[0].1.row_heights().len(), 2);
+    assert_eq!(book[1].1.row_heights().len(), 1);
+    assert_eq!(book[0].1.raw(&r("A1")), "10");
+    assert_eq!(book[0].1.max_row(), 0);
+}
+
+#[test]
+fn xlsx_loads_row_ht_on_start_and_empty_tags_and_rejects_invalid_sizes() {
+    let path = std::env::temp_dir().join(format!(
+        "rustsheet_row_ht_attrs_{}.xlsx",
+        std::process::id()
+    ));
+    xlsx_io::save_file(&path, &[("S", &Sheet::new(), &[])]).unwrap();
+    let mut archive = zip::ZipArchive::new(Cursor::new(std::fs::read(&path).unwrap())).unwrap();
+    let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    for i in 0..archive.len() {
+        let mut entry = archive.by_index(i).unwrap();
+        let mut data = Vec::new();
+        entry.read_to_end(&mut data).unwrap();
+        if entry.name().unwrap() == "xl/worksheets/sheet1.xml" {
+            data = br#"<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1" ht="30"><c r="A1" t="inlineStr"><is><t>cell</t></is></c></row><row r="2" ht="42.75"/><row r="3" ht="-1"/><row r="4" ht="NaN"/><row r="0" ht="30"/><row r="5" ht="0"/></sheetData></worksheet>"#.to_vec();
+        }
+        writer
+            .start_file(entry.name().unwrap(), SimpleFileOptions::default())
+            .unwrap();
+        writer.write_all(&data).unwrap();
+    }
+    std::fs::write(&path, writer.finish().unwrap().into_inner()).unwrap();
+    let book = xlsx_io::load_file(&path).unwrap();
+    std::fs::remove_file(path).unwrap();
+    let sheet = &book[0].1;
+    assert_eq!(sheet.row_height(0), 40.0);
+    assert_eq!(sheet.row_height(1), 57.0);
+    for row in 2..5 {
+        assert_eq!(sheet.row_height(row), rustsheet::model::ROW_H_PX);
+    }
+    assert_eq!(sheet.raw(&r("A1")), "cell");
+    assert_eq!(sheet.row_heights().len(), 2);
+}

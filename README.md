@@ -14,6 +14,8 @@ engine/model is covered by unit tests and the UI is a thin shell on top.
   `AND`/`OR`/`NOT`, `COUNT`/`COUNTA`/`COUNTIF`, `SUMIF`, `ABS`/`ROUND`,
   `VLOOKUP`/`HLOOKUP`, `TEXT`, `LEFT`/`RIGHT`/`MID`, `CONCAT`, `TODAY`/`NOW`/
   `YEAR`/`MONTH`/`DAY`, comparisons, `;` argument separator, postfix `%`.
+  Join display strings with `&` (e.g. `=A1&"*"`); arithmetic binds before
+  concatenation, comparisons after it.
   Cross-sheet refs `Sheet2!A1` / `'My Sheet'!A1` / `2022!B367:2022!B372`. Blank and
   numeric-looking text coerce in arithmetic like Excel. Circular references report
   `#CYCLE!` and propagate to dependents.

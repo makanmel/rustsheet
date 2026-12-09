@@ -84,3 +84,45 @@ fn undo_column_width() {
     assert!(undo.redo(&mut sh, &mut ws));
     assert_eq!(ws[1], 140.0);
 }
+
+#[test]
+fn row_height_batch_undo_redo_restores_defaults_in_one_step() {
+    let mut sheet = Sheet::new();
+    let mut undo = UndoStack::new();
+    undo.begin_batch();
+    assert!(undo.record_height(&mut sheet, 1, 80.0));
+    assert!(undo.record_height(&mut sheet, 2, 56.5));
+    assert!(!undo.record_height(&mut sheet, 2, 56.5));
+    undo.end_batch();
+    assert_eq!(sheet.row_height(1), 80.0);
+    assert_eq!(sheet.row_height(2), 56.5);
+    assert!(undo.undo(&mut sheet, &mut []));
+    assert!(!undo.can_undo());
+    assert!(sheet.row_heights().is_empty());
+    assert!(undo.redo(&mut sheet, &mut []));
+    assert_eq!(sheet.row_height(1), 80.0);
+    assert_eq!(sheet.row_height(2), 56.5);
+    assert!(!undo.can_redo());
+    undo.begin_batch();
+    assert!(!undo.record_height(&mut sheet, 1, 80.0));
+    assert!(!undo.record_height(&mut sheet, 1, f32::NAN));
+    undo.end_batch();
+    assert!(undo.undo(&mut sheet, &mut []));
+    assert!(sheet.row_heights().is_empty());
+    assert!(!undo.can_undo());
+}
+
+#[test]
+fn row_height_structural_undo_uses_sheet_snapshot() {
+    let mut sheet = Sheet::new();
+    sheet.set_row_height(2, 80.0);
+    let before = sheet.clone();
+    sheet.delete_row(2);
+    let mut undo = UndoStack::new();
+    undo.record_sheet(&before, &sheet, &[], &[]);
+    assert_eq!(sheet.row_height(2), rustsheet::model::ROW_H_PX);
+    assert!(undo.undo(&mut sheet, &mut []));
+    assert_eq!(sheet.row_height(2), 80.0);
+    assert!(undo.redo(&mut sheet, &mut []));
+    assert!(sheet.row_heights().is_empty());
+}

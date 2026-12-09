@@ -82,11 +82,15 @@ fn write_sheet(
     sheet: &Sheet,
     col_widths: &[f32],
 ) -> Result<(), String> {
+    ws.set_default_row_height_pixels(crate::model::ROW_H_PX as u32);
     for (c, &px) in col_widths.iter().enumerate() {
         if (px - crate::model::COL_W_PX).abs() > 0.5 {
             ws.set_column_width_pixels(c as u16, (px - 5.0).max(1.0) as u32)
                 .map_err(err)?;
         }
+    }
+    for (&row, &height) in sheet.row_heights() {
+        ws.set_row_height(row, height as f64 * 0.75).map_err(err)?;
     }
     let date_fmt = rust_xlsxwriter::Format::new().set_num_format("yyyy-mm-dd");
     for (r, cell) in sheet.iter_cells() {
@@ -237,6 +241,21 @@ pub fn load_file(path: &Path) -> Result<Vec<(String, Sheet, Vec<f32>)>, String> 
     Ok(out)
 }
 
+fn read_row_height(e: &quick_xml::events::BytesStart, sheet: &mut Sheet) {
+    let mut row: Option<u32> = None;
+    let mut height: Option<f32> = None;
+    for attr in e.attributes().flatten() {
+        match attr.key.local_name().as_ref() {
+            "r" => row = attr_str(&attr).parse().ok(),
+            "ht" => height = attr_str(&attr).parse().ok(),
+            _ => {}
+        }
+    }
+    if let (Some(row), Some(height)) = (row.and_then(|r| r.checked_sub(1)), height) {
+        sheet.set_row_height(row, height * (4.0 / 3.0));
+    }
+}
+
 fn load_sheet_part(
     sheet_xml: &str,
     shared: &[String],
@@ -246,6 +265,7 @@ fn load_sheet_part(
     // <cols><col min max width .../></cols> — Excel widths are in
     // characters of the workbook's base font; Calibri 11 ≈ 7px/char
     // plus ~5px cell padding. `min`/`max` are 1-based inclusive.
+    let mut sheet = Sheet::new();
     let mut col_widths: Vec<f32> = Vec::new();
     for (m, _) in sheet_xml.match_indices("<col ") {
         let tail = &sheet_xml[m..];
@@ -324,6 +344,7 @@ fn load_sheet_part(
         loop {
             match rdr.read_event_into(&mut buf) {
                 Ok(quick_xml::events::Event::Start(e)) => match e.local_name().as_ref() {
+                    "row" => read_row_height(&e, &mut sheet),
                     "c" => {
                         cur = Some(pending_attrs(&e));
                     }
@@ -442,6 +463,8 @@ fn load_sheet_part(
                     // a styled-but-empty cell, no children to wait for
                     if e.local_name().as_ref() == "c" {
                         pending.push(pending_attrs(&e));
+                    } else if e.local_name().as_ref() == "row" {
+                        read_row_height(&e, &mut sheet);
                     }
                 }
                 Ok(quick_xml::events::Event::Eof) => break,
@@ -452,7 +475,6 @@ fn load_sheet_part(
         }
     }
 
-    let mut sheet = Sheet::new();
     for p in pending {
         let raw = match p.raw {
             Some(r) if !r.is_empty() => Some(r),

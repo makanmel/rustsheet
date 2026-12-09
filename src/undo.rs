@@ -22,7 +22,16 @@ enum Edit {
     },
     /// one column-resize drag — recorded once on release so per-frame
     /// pointer deltas don't flood the stack
-    Width { col: usize, old: f32, new: f32 },
+    Width {
+        col: usize,
+        old: f32,
+        new: f32,
+    },
+    Height {
+        row: u32,
+        old: f32,
+        new: f32,
+    },
     /// several cell edits grouped as one undo step (paste, fill, delete,
     /// range restyle). Undo applies them in reverse order — a cut-paste
     /// can touch a cell twice, so last-write must restore first.
@@ -44,6 +53,7 @@ impl Edit {
             Edit::Width { col, .. } => {
                 format!("width of column {}", CellRef::col_name(*col as u32))
             }
+            Edit::Height { row, .. } => format!("height of row {}", row + 1),
             Edit::Batch(edits) => match edits.as_slice() {
                 [single] => single.describe(),
                 _ => format!("edit of {} cells", edits.len()),
@@ -162,6 +172,16 @@ impl UndoStack {
         true
     }
 
+    pub fn record_height(&mut self, sheet: &mut Sheet, row: u32, height: f32) -> bool {
+        let old = sheet.row_height(row);
+        if !sheet.set_row_height(row, height) {
+            return false;
+        }
+        let new = sheet.row_height(row);
+        self.push_edit(Edit::Height { row, old, new });
+        true
+    }
+
     pub fn can_undo(&self) -> bool {
         !self.undo.is_empty()
     }
@@ -228,6 +248,9 @@ impl UndoStack {
                     *w = *old;
                 }
             }
+            Edit::Height { row, old, .. } => {
+                sheet.set_row_height(*row, *old);
+            }
             Edit::Batch(edits) => {
                 for e in edits.iter().rev() {
                     Self::undo_edit(e, sheet, widths);
@@ -257,6 +280,9 @@ impl UndoStack {
                 if let Some(w) = widths.get_mut(*col) {
                     *w = *new;
                 }
+            }
+            Edit::Height { row, new, .. } => {
+                sheet.set_row_height(*row, *new);
             }
             Edit::Batch(edits) => {
                 for e in edits {

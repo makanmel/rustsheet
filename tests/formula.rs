@@ -284,3 +284,126 @@ fn sheet_refs() {
     );
     assert_eq!(e.retarget_sheet("Sheet2", None).to_source(), "(#REF!+1)");
 }
+
+#[test]
+fn escaped_string_quotes_decode_and_serialize_losslessly() {
+    for text in [
+        "",
+        "\"",
+        "\"\"",
+        "abc\"",
+        "\"abc",
+        "a \"quoted\" value",
+        "Поставка & QUERY(A:D)",
+    ] {
+        let source = format!("\"{}\"", text.replace('"', "\"\""));
+        let expr = parse_formula(&source).unwrap();
+        assert_eq!(expr, Expr::Str(text.into()));
+        assert_eq!(expr.to_source(), source);
+        assert_eq!(parse_formula(&expr.to_source()).unwrap(), expr);
+    }
+    let expr =
+        parse_formula(r#"IFERROR(__xludf.DUMMYFUNCTION("IF(B2<>"""";""Поставка"")");A1)"#).unwrap();
+    let shifted = expr.shifted(1, 1);
+    assert_eq!(parse_formula(&shifted.to_source()).unwrap(), shifted);
+    assert_eq!(shifted.refs(), vec![CellRef { col: 1, row: 1 }]);
+}
+
+#[test]
+fn escaped_quotes_still_require_a_closing_string_delimiter() {
+    for source in ["\"", "\"unterminated", "\"a\"\"", "\"\"\""] {
+        assert!(parse_formula(source).is_err(), "{source}");
+    }
+}
+
+#[test]
+fn whole_column_ranges_parse_serialize_and_preserve_anchors_on_copy() {
+    for source in ["$A:$A", "A:D", "$A:D", "Data!$A:$D", "'Поставка'!A:D"] {
+        let expr = parse_formula(source).unwrap();
+        assert!(matches!(expr, Expr::ColumnRange(..)));
+        assert_eq!(expr.to_source(), source);
+        assert!(expr.refs().is_empty());
+        assert_eq!(parse_formula(&expr.to_source()).unwrap(), expr);
+    }
+    assert_eq!(parse_formula("A : A").unwrap().to_source(), "A:A");
+    let expr = parse_formula("SUM($A:D)").unwrap();
+    assert_eq!(expr.shifted(2, 99).to_source(), "SUM($A:F)");
+    assert_eq!(
+        expr.adjusted(rustsheet::formula::GridOp::InsertRow(0)),
+        expr
+    );
+    assert_eq!(
+        expr.adjusted(rustsheet::formula::GridOp::InsertCol(0))
+            .to_source(),
+        "SUM($B:E)"
+    );
+    assert_eq!(
+        parse_formula("A:A")
+            .unwrap()
+            .adjusted(rustsheet::formula::GridOp::DeleteCol(0)),
+        Expr::ErrRef
+    );
+    assert_eq!(
+        parse_formula("Data!$A:$A")
+            .unwrap()
+            .retarget_sheet("Data", Some("New"))
+            .to_source(),
+        "New!$A:$A"
+    );
+    for source in ["$A", "A:", "A:A1", "A1:A", "$A$:$A"] {
+        assert!(parse_formula(source).is_err(), "{source}");
+    }
+}
+
+#[test]
+fn concat_parses_with_excel_precedence_associativity_and_round_trips() {
+    let expr = parse_formula("A1&B1+C1").unwrap();
+    assert!(matches!(&expr, Expr::Concat(_, right) if matches!(right.as_ref(), Expr::Add(..))));
+    assert_eq!(expr.to_source(), "(A1&(B1+C1))");
+    let cmp = parse_formula("A1&B1=C1").unwrap();
+    assert!(matches!(&cmp, Expr::Cmp(_, left, _) if matches!(left.as_ref(), Expr::Concat(..))));
+    let chain = parse_formula(r#""a"&"b"&"c""#).unwrap();
+    assert!(matches!(&chain, Expr::Concat(left, _) if matches!(left.as_ref(), Expr::Concat(..))));
+    for source in [
+        "A1&B1+C1",
+        "A1&B1=C1",
+        r#""a&b"&"c""#,
+        r#"A1&"quote ""here""""#,
+    ] {
+        let expr = parse_formula(source).unwrap();
+        assert_eq!(parse_formula(&expr.to_source()).unwrap(), expr);
+    }
+    for source in ["&A1", "A1&", "A1&&B1"] {
+        assert!(parse_formula(source).is_err(), "{source}");
+    }
+}
+
+#[test]
+fn concat_reference_traversals_cover_copy_structure_and_sheet_rename() {
+    let expr = parse_formula("$A1&B$2").unwrap();
+    assert_eq!(
+        expr.refs(),
+        vec!["A1".parse().unwrap(), "B2".parse().unwrap()]
+    );
+    assert_eq!(expr.shifted(1, 1).to_source(), "($A2&C$2)");
+    assert_eq!(
+        expr.adjusted(rustsheet::formula::GridOp::InsertRow(0))
+            .to_source(),
+        "($A2&B$3)"
+    );
+    assert_eq!(
+        expr.adjusted(rustsheet::formula::GridOp::DeleteCol(0))
+            .to_source(),
+        "(#REF!&A$2)"
+    );
+    assert!(expr.shifted(0, -1).has_shift_error());
+    let external = parse_formula("Data!A1&B2").unwrap();
+    assert_eq!(
+        external.retarget_sheet("Data", Some("New")).to_source(),
+        "(New!A1&B2)"
+    );
+    assert_eq!(
+        external.retarget_sheet("Data", None).to_source(),
+        "(#REF!&B2)"
+    );
+}

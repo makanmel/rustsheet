@@ -1,5 +1,7 @@
 use crate::formula::{CmpOp, Expr, GridOp, adjust_ref, parse_formula};
-use crate::model::{CellRef, Style, Value, civil_from_days, days_from_civil, days_in_month};
+use crate::model::{
+    CellRef, MAX_ROW_H_PX, ROW_H_PX, Style, Value, civil_from_days, days_from_civil, days_in_month,
+};
 use crate::xlsx_io::parse_fmt_code;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::sync::Arc;
@@ -21,6 +23,7 @@ pub struct Cell {
 #[derive(Default, Clone)]
 pub struct Sheet {
     cells: FxHashMap<CellRef, Cell>,
+    row_heights: FxHashMap<u32, f32>,
     /// bounding box for CSV/navigation
     max_col: u32,
     max_row: u32,
@@ -34,6 +37,30 @@ pub struct Sheet {
 impl Sheet {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn row_height(&self, row: u32) -> f32 {
+        self.row_heights.get(&row).copied().unwrap_or(ROW_H_PX)
+    }
+
+    pub fn row_heights(&self) -> &FxHashMap<u32, f32> {
+        &self.row_heights
+    }
+
+    pub fn set_row_height(&mut self, row: u32, height: f32) -> bool {
+        if row >= 1_048_576 || !height.is_finite() || height <= 0.0 {
+            return false;
+        }
+        let height = height.clamp(1.0, MAX_ROW_H_PX);
+        if self.row_height(row) == height {
+            return false;
+        }
+        if height == ROW_H_PX {
+            self.row_heights.remove(&row);
+        } else {
+            self.row_heights.insert(row, height);
+        }
+        true
     }
 
     pub fn raw(&self, r: &CellRef) -> &str {
@@ -181,6 +208,15 @@ impl Sheet {
     /// `Expr::adjusted` (a deleted ref serializes as `#REF!` inline,
     /// same as Excel). One recalc at the end.
     fn shift_grid(&mut self, op: GridOp) {
+        if matches!(op, GridOp::InsertRow(_) | GridOp::DeleteRow(_)) {
+            self.row_heights = std::mem::take(&mut self.row_heights)
+                .into_iter()
+                .filter_map(|(row, height)| {
+                    let row = adjust_ref(CellRef { col: 0, row }, op, false)?.row;
+                    (row < 1_048_576).then_some((row, height))
+                })
+                .collect();
+        }
         let old = std::mem::take(&mut self.cells);
         self.cells = old
             .into_iter()
@@ -294,7 +330,7 @@ impl Sheet {
                 .and_then(|m| m.get(&r.cell))
                 .cloned()
                 .unwrap_or(Value::Empty),
-            Expr::Range(..) | Expr::SheetRange(..) => {
+            Expr::Range(..) | Expr::SheetRange(..) | Expr::ColumnRange(..) => {
                 Value::Error("#ERR!".into()) // range outside func
             }
             Expr::ErrRef => Value::Error("#REF!".into()),
@@ -305,6 +341,17 @@ impl Sheet {
                     Some(n) => Value::Number(-n),
                     None => v.propagate_or("#ERR!"),
                 }
+            }
+            Expr::Concat(a, b) => {
+                let left = self.eval_expr(a, memo, visiting, stack);
+                if matches!(left, Value::Error(_)) {
+                    return left;
+                }
+                let right = self.eval_expr(b, memo, visiting, stack);
+                if matches!(right, Value::Error(_)) {
+                    return right;
+                }
+                Value::Text(left.display() + &right.display())
             }
             Expr::Add(a, b) => self.arith(a, b, Arith::Add, memo, visiting, stack),
             Expr::Sub(a, b) => self.arith(a, b, Arith::Sub, memo, visiting, stack),
@@ -392,6 +439,159 @@ impl Sheet {
         }
     }
 
+    fn range_box(&self, expr: &Expr) -> Option<(Option<String>, CellRef, CellRef)> {
+        match expr {
+            Expr::Range(a, b) => Some((None, a.cell, b.cell)),
+            Expr::SheetRange(s, a, b) => Some((Some(s.clone()), a.cell, b.cell)),
+            Expr::Cell(r) => Some((None, r.cell, r.cell)),
+            Expr::SheetCell(s, r) => Some((Some(s.clone()), r.cell, r.cell)),
+            Expr::ColumnRange(sheet, a, b) => {
+                let last = if let Some(name) = sheet {
+                    self.extern_sheets
+                        .get(&name.to_uppercase())
+                        .and_then(|cells| cells.keys().map(|r| r.row).max())
+                        .unwrap_or(0)
+                } else {
+                    self.max_row
+                };
+                Some((
+                    sheet.clone(),
+                    CellRef {
+                        col: a.cell.col,
+                        row: 0,
+                    },
+                    CellRef {
+                        col: b.cell.col,
+                        row: last.saturating_add(1).min(1_048_575),
+                    },
+                ))
+            }
+            _ => None,
+        }
+    }
+
+    fn blank_at(&self, sheet: Option<&str>, cell: &CellRef) -> bool {
+        if let Some(name) = sheet {
+            self.extern_sheets
+                .get(&name.to_uppercase())
+                .and_then(|m| m.get(cell))
+                .is_none_or(|v| matches!(v, Value::Empty))
+        } else {
+            self.raw(cell).is_empty()
+        }
+    }
+
+    fn eval_match(
+        &self,
+        args: &[Expr],
+        memo: &mut FxHashMap<CellRef, Value>,
+        visiting: &mut FxHashSet<CellRef>,
+        stack: &mut Vec<CellRef>,
+    ) -> Value {
+        if !(2..=3).contains(&args.len()) {
+            return Value::Error("#ERR!".into());
+        }
+        let lookup = self.eval_expr(&args[0], memo, visiting, stack);
+        if matches!(lookup, Value::Error(_)) {
+            return lookup;
+        }
+        let mode = if let Some(arg) = args.get(2) {
+            let value = self.eval_expr(arg, memo, visiting, stack);
+            match value.as_num() {
+                Some(n) if matches!(n, -1.0 | 0.0 | 1.0) => n,
+                _ => return value.propagate_or("#ERR!"),
+            }
+        } else {
+            1.0
+        };
+        let mut source = &args[1];
+        while let Expr::Func(name, args) = source {
+            if name != "ARRAYFORMULA" {
+                break;
+            }
+            if args.len() != 1 {
+                return Value::Error("#ERR!".into());
+            }
+            source = &args[0];
+        }
+        let blank = if let Expr::Func(name, args) = source {
+            if name == "ISBLANK" {
+                if args.len() != 1 {
+                    return Value::Error("#ERR!".into());
+                }
+                source = &args[0];
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        let Some((sheet, a, b)) = self.range_box(source) else {
+            return Value::Error("#ERR!".into());
+        };
+        let (c0, c1, r0, r1) = (
+            a.col.min(b.col),
+            a.col.max(b.col),
+            a.row.min(b.row),
+            a.row.max(b.row),
+        );
+        if c0 != c1 && r0 != r1 {
+            return Value::Error("#N/A".into());
+        }
+        let length = if c0 == c1 { r1 - r0 + 1 } else { c1 - c0 + 1 };
+        let mut found = None;
+        for offset in 0..length {
+            let cell = CellRef {
+                col: c0 + if r0 == r1 { offset } else { 0 },
+                row: r0 + if c0 == c1 { offset } else { 0 },
+            };
+            let value = if blank {
+                Value::Bool(self.blank_at(sheet.as_deref(), &cell))
+            } else if let Some(name) = &sheet {
+                self.extern_sheets
+                    .get(&name.to_uppercase())
+                    .and_then(|m| m.get(&cell))
+                    .cloned()
+                    .unwrap_or(Value::Empty)
+            } else {
+                self.eval_cell(&cell, memo, visiting, stack)
+            };
+            if matches!(value, Value::Error(_)) {
+                return value;
+            }
+            let order = match (&value, &lookup) {
+                (Value::Text(a), Value::Text(b)) => Some(a.to_lowercase().cmp(&b.to_lowercase())),
+                (Value::Bool(a), Value::Bool(b)) => Some(a.cmp(b)),
+                (Value::Number(_) | Value::Date(_), Value::Number(_) | Value::Date(_)) => value
+                    .as_num()
+                    .unwrap()
+                    .partial_cmp(&lookup.as_num().unwrap()),
+                (Value::Empty, Value::Empty) => Some(std::cmp::Ordering::Equal),
+                _ => None,
+            };
+            let hit = if mode == 0.0 {
+                match (&value, &lookup) {
+                    (Value::Text(text), Value::Text(pattern)) => {
+                        wild_match(&pattern.to_lowercase(), &text.to_lowercase())
+                    }
+                    _ => order == Some(std::cmp::Ordering::Equal),
+                }
+            } else {
+                order.is_some_and(|o| if mode == 1.0 { !o.is_gt() } else { !o.is_lt() })
+            };
+            if hit {
+                found = Some(offset + 1);
+                if mode == 0.0 {
+                    break;
+                }
+            }
+        }
+        found
+            .map(|n| Value::Number(n as f64))
+            .unwrap_or_else(|| Value::Error("#N/A".into()))
+    }
+
     fn eval_func(
         &self,
         name: &str,
@@ -404,16 +604,35 @@ impl Sheet {
         let name = if name == "AVERAGE" { "AVG" } else { name };
         // scalar/logical functions — eager args, no ranges
         match name {
+            "MATCH" => return self.eval_match(args, memo, visiting, stack),
+            "ARRAYFORMULA" => {
+                if args.len() != 1 {
+                    return Value::Error("#ERR!".into());
+                }
+                return self.eval_expr(&args[0], memo, visiting, stack);
+            }
+            "ISBLANK" => {
+                if args.len() != 1 {
+                    return Value::Error("#ERR!".into());
+                }
+                return if let Some((sheet, a, b)) = self.range_box(&args[0]) {
+                    if a != b {
+                        return Value::Error("#ERR!".into());
+                    }
+                    Value::Bool(self.blank_at(sheet.as_deref(), &a))
+                } else {
+                    Value::Bool(matches!(
+                        self.eval_expr(&args[0], memo, visiting, stack),
+                        Value::Empty
+                    ))
+                };
+            }
             "VLOOKUP" | "HLOOKUP" => {
                 if !(3..=4).contains(&args.len()) {
                     return Value::Error("#ERR!".into());
                 }
-                let (sheet, a, b) = match &args[1] {
-                    Expr::Range(a, b) => (None, a.cell, b.cell),
-                    Expr::SheetRange(s, a, b) => (Some(s), a.cell, b.cell),
-                    Expr::Cell(r) => (None, r.cell, r.cell),
-                    Expr::SheetCell(s, r) => (Some(s), r.cell, r.cell),
-                    _ => return Value::Error("#ERR!".into()),
+                let Some((sheet, a, b)) = self.range_box(&args[1]) else {
+                    return Value::Error("#ERR!".into());
                 };
                 let val = self.eval_expr(&args[0], memo, visiting, stack);
                 if matches!(val, Value::Error(_)) {
@@ -453,7 +672,7 @@ impl Sheet {
                     Criterion::of(&val)
                 };
                 let mut read = |r: CellRef| {
-                    if let Some(s) = sheet {
+                    if let Some(s) = &sheet {
                         self.extern_sheets
                             .get(&s.to_uppercase())
                             .and_then(|m| m.get(&r))
@@ -570,6 +789,26 @@ impl Sheet {
                         .unwrap_or(0.0),
                 );
             }
+            "IFERROR" => {
+                if args.len() != 2 {
+                    return Value::Error("#ERR!".into());
+                }
+                let value = self.eval_expr(&args[0], memo, visiting, stack);
+                return if matches!(value, Value::Error(_)) {
+                    self.eval_expr(&args[1], memo, visiting, stack)
+                } else {
+                    value
+                };
+            }
+            "ISERROR" => {
+                if args.len() != 1 {
+                    return Value::Error("#ERR!".into());
+                }
+                return Value::Bool(matches!(
+                    self.eval_expr(&args[0], memo, visiting, stack),
+                    Value::Error(_)
+                ));
+            }
             "IF" => {
                 if args.len() < 2 || args.len() > 3 {
                     return Value::Error("#ERR!".into());
@@ -629,6 +868,98 @@ impl Sheet {
                     None => v.propagate_or("#ERR!"),
                 };
             }
+            "INT" => {
+                if args.len() != 1 {
+                    return Value::Error("#ERR!".into());
+                }
+                let value = self.eval_expr(&args[0], memo, visiting, stack);
+                return match value.as_num() {
+                    Some(n) => Value::Number(n.floor()),
+                    None => value.propagate_or("#ERR!"),
+                };
+            }
+            "CEILING" | "FLOOR" => {
+                if args.len() != 2 {
+                    return Value::Error("#ERR!".into());
+                }
+                let value = self.eval_expr(&args[0], memo, visiting, stack);
+                let Some(n) = value.as_num() else {
+                    return value.propagate_or("#ERR!");
+                };
+                let value = self.eval_expr(&args[1], memo, visiting, stack);
+                let Some(sig) = value.as_num() else {
+                    return value.propagate_or("#ERR!");
+                };
+                if sig == 0.0 || !sig.is_finite() || !n.is_finite() {
+                    return Value::Error("#ERR!".into());
+                }
+                let step = sig.abs();
+                let scaled = n.abs() / step;
+                if !scaled.is_finite() {
+                    return Value::Number(n);
+                }
+                let multiple = if name == "CEILING" {
+                    if n == 0.0 {
+                        0.0
+                    } else {
+                        scaled.ceil().max(1.0)
+                    }
+                } else {
+                    scaled.floor()
+                };
+                let magnitude = multiple * step;
+                return if magnitude.is_finite() {
+                    Value::Number(magnitude.copysign(n))
+                } else {
+                    Value::Error("#ERR!".into())
+                };
+            }
+            "ROUNDUP" | "ROUNDDOWN" => {
+                if !(1..=2).contains(&args.len()) {
+                    return Value::Error("#ERR!".into());
+                }
+                let value = self.eval_expr(&args[0], memo, visiting, stack);
+                let Some(n) = value.as_num() else {
+                    return value.propagate_or("#ERR!");
+                };
+                let digits = if let Some(arg) = args.get(1) {
+                    let value = self.eval_expr(arg, memo, visiting, stack);
+                    let Some(digits) = value.as_num() else {
+                        return value.propagate_or("#ERR!");
+                    };
+                    digits.trunc()
+                } else {
+                    0.0
+                };
+                if !n.is_finite() || !digits.is_finite() {
+                    return Value::Error("#ERR!".into());
+                }
+                if n == 0.0 {
+                    return Value::Number(n);
+                }
+                let scale = 10f64.powi(digits as i32);
+                let scaled = n.abs() * scale;
+                if scale.is_infinite() || scaled >= 4_503_599_627_370_496.0 {
+                    return Value::Number(n);
+                }
+                if scale == 0.0 {
+                    return if name == "ROUNDDOWN" {
+                        Value::Number(0.0f64.copysign(n))
+                    } else {
+                        Value::Error("#ERR!".into())
+                    };
+                }
+                let magnitude = if name == "ROUNDUP" {
+                    scaled.ceil().max(1.0) / scale
+                } else {
+                    scaled.trunc() / scale
+                };
+                return if magnitude.is_finite() {
+                    Value::Number(magnitude.copysign(n))
+                } else {
+                    Value::Error("#ERR!".into())
+                };
+            }
             "ROUND" => {
                 if args.len() != 2 {
                     return Value::Error("#ERR!".into());
@@ -649,11 +980,9 @@ impl Sheet {
             // top-left — Excel aligns them cell-for-cell, not by intersection.
             "SUMIF" | "COUNTIF" => {
                 let arg_box = |e: &Expr| -> Option<(CellRef, CellRef)> {
-                    match e {
-                        Expr::Range(a, b) => Some((a.cell, b.cell)),
-                        Expr::Cell(r) => Some((r.cell, r.cell)),
-                        _ => None,
-                    }
+                    self.range_box(e)
+                        .filter(|(sheet, _, _)| sheet.is_none())
+                        .map(|(_, a, b)| (a, b))
                 };
                 let want = if name == "SUMIF" { 2..=3 } else { 2..=2 };
                 let Some((ca, cb)) = args.first().and_then(arg_box) else {
@@ -769,6 +1098,22 @@ impl Sheet {
                         for col in a.cell.col.min(b.cell.col)..=a.cell.col.max(b.cell.col) {
                             let v = self.eval_cell(&CellRef { col, row }, memo, visiting, stack);
                             if let Err(e) = push(v) {
+                                return e;
+                            }
+                        }
+                    }
+                }
+                Expr::ColumnRange(..) => {
+                    let (sheet, a, b) = self.range_box(arg).unwrap();
+                    for row in a.row..=b.row {
+                        for col in a.col.min(b.col)..=a.col.max(b.col) {
+                            let cell = CellRef { col, row };
+                            let value = if let Some(name) = &sheet {
+                                ext(name, &cell)
+                            } else {
+                                self.eval_cell(&cell, memo, visiting, stack)
+                            };
+                            if let Err(e) = push(value) {
                                 return e;
                             }
                         }

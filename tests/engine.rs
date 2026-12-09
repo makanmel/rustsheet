@@ -759,3 +759,570 @@ fn text_common_date_tokens_and_if_coercion() {
     sh.set_raw(&r("B2"), r#"=IF(A2<>"";TEXT(A2;"yyyy-mm");"")"#);
     assert_eq!(sh.value(&r("B2")), &Value::Text(String::new()));
 }
+
+#[test]
+fn iferror_preserves_non_error_values_and_skips_fallback() {
+    let mut sh = Sheet::new();
+    for (formula, expected) in [
+        ("=IFERROR(42;1/0)", Value::Number(42.0)),
+        ("=IFERROR(0;UNKNOWN())", Value::Number(0.0)),
+        ("=IFERROR(FALSE;1/0)", Value::Bool(false)),
+        (r#"=IFERROR("";1/0)"#, Value::Text(String::new())),
+        (r#"=IFERROR("hello";1/0)"#, Value::Text("hello".into())),
+        ("=IFERROR(Z99;1/0)", Value::Empty),
+        (
+            "=IFERROR(DATE(2024;1;1);1/0)",
+            Value::date_from_ymd(2024, 1, 1).unwrap(),
+        ),
+        ("=IFERROR(1;IFERROR(1/0;1/0))", Value::Number(1.0)),
+    ] {
+        sh.set_raw(&r("A1"), formula);
+        assert_eq!(sh.value(&r("A1")), &expected, "{formula}");
+    }
+}
+
+#[test]
+fn iferror_catches_errors_and_propagates_only_evaluated_fallback_errors() {
+    let mut sh = Sheet::new();
+    for (formula, expected) in [
+        ("=IFERROR(1/0;1440)", Value::Number(1440.0)),
+        ("=IFERROR(UNKNOWN();1440)", Value::Number(1440.0)),
+        ("=IFERROR(#REF!;1440)", Value::Number(1440.0)),
+        ("=IFERROR(LEFT(1;-1);1440)", Value::Number(1440.0)),
+        ("=IFERROR(VLOOKUP(99;B1:B2;1);1440)", Value::Number(1440.0)),
+        ("=IFERROR(1/0;IFERROR(1/0;7))", Value::Number(7.0)),
+        (
+            "=IFERROR(1/0;IFERROR(1/0;1/0))",
+            Value::Error("#DIV/0!".into()),
+        ),
+        ("=IFERROR(1/0;UNKNOWN())", Value::Error("#NAME?".into())),
+    ] {
+        sh.set_raw(&r("A1"), formula);
+        assert_eq!(sh.value(&r("A1")), &expected, "{formula}");
+    }
+    sh.set_raw(&r("B1"), "=1/0");
+    sh.set_raw(&r("A1"), "=IFERROR(B1;7)");
+    assert_eq!(sh.value(&r("A1")), &Value::Number(7.0));
+    sh.set_raw(&r("B1"), "9");
+    assert_eq!(sh.value(&r("A1")), &Value::Number(9.0));
+}
+
+#[test]
+fn error_functions_reject_bad_arity() {
+    let mut sh = Sheet::new();
+    for formula in [
+        "=IFERROR()",
+        "=IFERROR(1)",
+        "=IFERROR(1;2;3)",
+        "=ISERROR()",
+        "=ISERROR(1;2)",
+    ] {
+        sh.set_raw(&r("A1"), formula);
+        assert_eq!(
+            sh.value(&r("A1")),
+            &Value::Error("#ERR!".into()),
+            "{formula}"
+        );
+    }
+}
+
+#[test]
+fn iferror_handles_dotted_google_sheets_and_excel_export_names() {
+    let mut sh = Sheet::new();
+    for name in [
+        "__xludf.DUMMYFUNCTION",
+        "_xlfn.UNKNOWN",
+        "__xludf.dummyfunction",
+    ] {
+        let unknown = format!(r#"{name}("QUERY(A:D; 'select A'); A1&B1")"#);
+        rustsheet::formula::parse_formula(&unknown)
+            .expect("dotted name must parse, not fail lexing");
+        sh.set_raw(&r("A1"), &format!("={unknown}"));
+        assert_eq!(sh.value(&r("A1")), &Value::Error("#NAME?".into()));
+        let formula = format!("=IFERROR({unknown};1440)");
+        sh.set_raw(&r("A1"), &formula);
+        assert_eq!(sh.value(&r("A1")), &Value::Number(1440.0));
+        assert_eq!(sh.raw(&r("A1")), formula);
+    }
+    sh.set_raw(&r("A1"), r#"=IFERROR(__xludf.DUMMYFUNCTION("...");"1440")"#);
+    assert_eq!(sh.value(&r("A1")), &Value::Text("1440".into()));
+}
+
+#[test]
+fn iserror_returns_boolean_for_errors_without_propagating_them() {
+    let mut sh = Sheet::new();
+    for (formula, expected) in [
+        ("=ISERROR(1/0)", true),
+        ("=ISERROR(UNKNOWN())", true),
+        ("=ISERROR(#REF!)", true),
+        ("=ISERROR(42)", false),
+        ("=ISERROR(FALSE)", false),
+        (r##"=ISERROR("#ERR!")"##, false),
+        ("=ISERROR(Z99)", false),
+        ("=ISERROR(IFERROR(1/0;42))", false),
+    ] {
+        sh.set_raw(&r("A1"), formula);
+        assert_eq!(sh.value(&r("A1")), &Value::Bool(expected), "{formula}");
+    }
+}
+
+#[test]
+fn iferror_handles_real_google_sheets_query_wrapper() {
+    let formula = r###"=IFERROR(__xludf.DUMMYFUNCTION("IF(B2<>"""", VLOOKUP(B2, QUERY('Поставка'!$A:$D,""SELECT B, MAX(A), MAX(D) WHERE A <= date '"" & TEXT(A2, ""yyyy-mm-dd"") & ""' GROUP BY B""), 3, FALSE), """")");1380.0)"###;
+    rustsheet::formula::parse_formula(&formula[1..]).expect("escaped quotes must parse");
+    let mut sh = Sheet::new();
+    sh.set_raw(&r("A1"), formula);
+    assert_eq!(sh.value(&r("A1")), &Value::Number(1380.0));
+    assert_eq!(sh.raw(&r("A1")), formula);
+}
+
+#[test]
+fn match_iferror_arrayformula_finds_existing_or_first_genuinely_blank_row() {
+    let mut sh = Sheet::new();
+    sh.set_raw(&r("A1"), "header");
+    sh.set_raw(&r("A2"), "needle");
+    sh.set_raw(&r("A3"), r#"="""#);
+    sh.set_style(&r("A4"), Some(rustsheet::model::Style::default()));
+    sh.set_raw(&r("L123"), "NEEDLE");
+    let formula = "=IFERROR(MATCH(L123;$A:$A;0);MATCH(TRUE;ARRAYFORMULA(ISBLANK(A1:A10511));0))";
+    sh.set_raw(&r("M123"), formula);
+    assert_eq!(sh.value(&r("M123")), &Value::Number(2.0));
+    sh.set_raw(&r("L123"), "missing");
+    assert_eq!(sh.value(&r("M123")), &Value::Number(4.0));
+    sh.set_raw(&r("A4"), "filled");
+    assert_eq!(sh.value(&r("M123")), &Value::Number(5.0));
+    sh.set_raw(&r("A4"), "missing");
+    assert_eq!(sh.value(&r("M123")), &Value::Number(4.0));
+    sh.set_raw(&r("M123"), "=MATCH(TRUE;ISBLANK(A1:A10511);0)");
+    assert_eq!(sh.value(&r("M123")), &Value::Number(5.0));
+}
+
+#[test]
+fn match_exact_numeric_text_bool_wildcards_and_approximate_modes() {
+    let mut sh = Sheet::new();
+    for (cell, raw) in [
+        ("A1", "1"),
+        ("A2", "3"),
+        ("A3", "3"),
+        ("A4", "5"),
+        ("B1", "5"),
+        ("C1", "3"),
+        ("D1", "1"),
+        ("E1", "Alpha"),
+        ("E2", "beta"),
+        ("E3", "FALSE"),
+    ] {
+        sh.set_raw(&r(cell), raw);
+    }
+    for (formula, expected) in [
+        ("=MATCH(3;A1:A4;0)", "2"),
+        ("=MATCH(4;A1:A4)", "3"),
+        ("=MATCH(4;B1:D1;-1)", "1"),
+        ("=MATCH(1;B1:D1;0)", "3"),
+        (r#"=MATCH("ALPHA";E1:E3;0)"#, "1"),
+        (r#"=MATCH("b*";E1:E3;0)"#, "2"),
+        ("=MATCH(FALSE;E1:E3;0)", "3"),
+        (r#"=MATCH("3";A1:A4;0)"#, "#N/A"),
+        ("=MATCH(7;A1:A4;0)", "#N/A"),
+        ("=MATCH(0;A1:A4;1)", "#N/A"),
+        ("=MATCH(7;B1:D1;-1)", "#N/A"),
+        ("=MATCH(1;A1:B2;0)", "#N/A"),
+        ("=MATCH(1/0;A1:A4;0)", "#DIV/0!"),
+    ] {
+        sh.set_raw(&r("G1"), formula);
+        assert_eq!(sh.value(&r("G1")).display(), expected, "{formula}");
+    }
+}
+
+#[test]
+fn isblank_checks_contents_not_evaluated_empty_strings() {
+    let mut sh = Sheet::new();
+    sh.set_raw(&r("A1"), r#"="""#);
+    sh.set_raw(&r("A2"), "=1/0");
+    sh.set_raw(&r("A3"), "=Z99");
+    for (formula, expected) in [
+        ("=ISBLANK(A1)", false),
+        ("=ISBLANK(A2)", false),
+        ("=ISBLANK(A3)", false),
+        ("=ISBLANK(A4)", true),
+        (r#"=ISBLANK("")"#, false),
+        ("=ISBLANK(1/0)", false),
+    ] {
+        sh.set_raw(&r("G1"), formula);
+        assert_eq!(sh.value(&r("G1")), &Value::Bool(expected), "{formula}");
+    }
+    sh.set_raw(&r("G1"), "=MATCH(TRUE;ARRAYFORMULA(ISBLANK(A1:A4));0)");
+    assert_eq!(sh.value(&r("G1")), &Value::Number(4.0));
+    sh.set_raw(&r("A4"), "0");
+    assert_eq!(sh.value(&r("G1")).display(), "#N/A");
+}
+
+#[test]
+fn whole_columns_work_with_lookups_aggregates_and_external_sheets() {
+    let mut sh = Sheet::new();
+    sh.set_raw(&r("A1"), "4");
+    sh.set_raw(&r("A100"), "8");
+    sh.set_raw(&r("B100"), "returned");
+    for (formula, expected) in [
+        ("=MATCH(8;$A:$A;0)", "100"),
+        ("=SUM(A:A)", "12"),
+        ("=COUNTIF(A:A;8)", "1"),
+        ("=VLOOKUP(8;A:B;2;FALSE)", "returned"),
+    ] {
+        sh.set_raw(&r("G1"), formula);
+        assert_eq!(sh.value(&r("G1")).display(), expected, "{formula}");
+    }
+    let mut other = Sheet::new();
+    other.set_extern("Other", &[("Data", &sh)]);
+    other.set_raw(&r("A1"), "=MATCH(8;Data!$A:$A;0)");
+    assert_eq!(other.value(&r("A1")), &Value::Number(100.0));
+}
+
+#[test]
+fn match_and_blank_helpers_reject_invalid_arity_and_modes() {
+    let mut sh = Sheet::new();
+    for formula in [
+        "=MATCH()",
+        "=MATCH(1)",
+        "=MATCH(1;A1:A2;0;1)",
+        "=MATCH(1;A1:A2;2)",
+        "=ISBLANK()",
+        "=ISBLANK(A1;A2)",
+        "=ARRAYFORMULA()",
+        "=ARRAYFORMULA(1;2)",
+        "=MATCH(TRUE;ARRAYFORMULA(ISBLANK(A1:A2);1);0)",
+    ] {
+        sh.set_raw(&r("G1"), formula);
+        assert_eq!(sh.value(&r("G1")).display(), "#ERR!", "{formula}");
+    }
+}
+
+#[test]
+fn match_first_blank_search_returns_na_when_all_10511_cells_are_filled() {
+    let mut sh = Sheet::new();
+    for row in 0..10511 {
+        sh.set_raw_bulk(&CellRef { col: 0, row }, "filled");
+    }
+    sh.set_raw_bulk(&r("L123"), "missing");
+    sh.set_raw_bulk(
+        &r("M123"),
+        "=IFERROR(MATCH(L123;$A:$A;0);MATCH(TRUE;ARRAYFORMULA(ISBLANK(A1:A10511));0))",
+    );
+    sh.finish_bulk();
+    assert_eq!(sh.value(&r("M123")).display(), "#N/A");
+    sh.set_raw(&r("A10511"), "");
+    assert_eq!(sh.value(&r("M123")), &Value::Number(10511.0));
+}
+
+#[test]
+fn roundup_and_rounddown_follow_sign_digits_and_half_cases() {
+    let mut sh = Sheet::new();
+    for (args, up, down) in [
+        ("2.5;0", 3.0, 2.0),
+        ("-2.5;0", -3.0, -2.0),
+        ("2.1;0", 3.0, 2.0),
+        ("-2.1;0", -3.0, -2.0),
+        ("1.234;2", 1.24, 1.23),
+        ("-1.234;2", -1.24, -1.23),
+        ("1.25;1", 1.3, 1.2),
+        ("-1.25;1", -1.3, -1.2),
+        ("1234;-2", 1300.0, 1200.0),
+        ("-1234;-2", -1300.0, -1200.0),
+        ("1250;-2", 1300.0, 1200.0),
+        ("-1250;-2", -1300.0, -1200.0),
+        ("12.34;1.9", 12.4, 12.3),
+        ("1234;-2.9", 1300.0, 1200.0),
+        ("2.5;0.9", 3.0, 2.0),
+        ("-2.5;-0.9", -3.0, -2.0),
+        ("2.5", 3.0, 2.0),
+        ("-2.5", -3.0, -2.0),
+        ("2.5;", 3.0, 2.0),
+        ("2;2", 2.0, 2.0),
+        ("0;-2", 0.0, 0.0),
+        ("0;1000", 0.0, 0.0),
+    ] {
+        for (name, expected) in [("ROUNDUP", up), ("ROUNDDOWN", down)] {
+            let formula = format!("={name}({args})");
+            sh.set_raw(&r("A1"), &formula);
+            assert!(
+                (num(&sh, "A1") - expected).abs() < 1e-12,
+                "{formula}: {}",
+                num(&sh, "A1")
+            );
+        }
+    }
+}
+
+#[test]
+fn directional_rounding_large_positive_digits_leave_numbers_unchanged() {
+    let mut sh = Sheet::new();
+    for name in ["ROUNDUP", "ROUNDDOWN"] {
+        for (args, expected) in [
+            ("1.23456789;100", 1.23456789),
+            ("-1.23456789;1000", -1.23456789),
+            ("42;1e20", 42.0),
+            ("1e308;2", 1e308),
+        ] {
+            let formula = format!("={name}({args})");
+            sh.set_raw(&r("A1"), &formula);
+            assert_eq!(num(&sh, "A1"), expected, "{formula}");
+        }
+    }
+}
+
+#[test]
+fn directional_rounding_matches_round_coercion_and_error_propagation() {
+    let mut sh = Sheet::new();
+    for name in ["ROUNDUP", "ROUNDDOWN"] {
+        for (args, expected) in [
+            ("TRUE;FALSE", "1"),
+            ("Z99;0", "0"),
+            (r#""text";2"#, "#ERR!"),
+            (r#"2;"text""#, "#ERR!"),
+            (r#""2.5";0"#, "#ERR!"),
+            ("1/0;0", "#DIV/0!"),
+            ("2;1/0", "#DIV/0!"),
+            ("0;UNKNOWN()", "#NAME?"),
+        ] {
+            let formula = format!("={name}({args})");
+            sh.set_raw(&r("A1"), &formula);
+            assert_eq!(sh.value(&r("A1")).display(), expected, "{formula}");
+        }
+    }
+}
+
+#[test]
+fn directional_rounding_rejects_invalid_arity() {
+    let mut sh = Sheet::new();
+    for name in ["ROUNDUP", "ROUNDDOWN"] {
+        for args in ["", "1;2;3"] {
+            let formula = format!("={name}({args})");
+            sh.set_raw(&r("A1"), &formula);
+            assert_eq!(sh.value(&r("A1")).display(), "#ERR!", "{formula}");
+        }
+    }
+}
+
+#[test]
+fn int_floors_both_signs_instead_of_truncating() {
+    let mut sh = Sheet::new();
+    for (arg, expected) in [
+        ("2.9", 2.0),
+        ("-2.1", -3.0),
+        ("2", 2.0),
+        ("-2", -2.0),
+        ("0", 0.0),
+        ("-0.1", -1.0),
+        ("TRUE", 1.0),
+        ("Z99", 0.0),
+    ] {
+        let formula = format!("=INT({arg})");
+        sh.set_raw(&r("A1"), &formula);
+        assert_eq!(num(&sh, "A1"), expected, "{formula}");
+    }
+}
+
+#[test]
+fn ceiling_and_floor_round_to_significance_magnitude() {
+    let mut sh = Sheet::new();
+    for (args, ceiling, floor) in [
+        ("2.1;1", 3.0, 2.0),
+        ("-2.1;1", -3.0, -2.0),
+        ("2.1;-1", 3.0, 2.0),
+        ("-2.1;-1", -3.0, -2.0),
+        ("5;2", 6.0, 4.0),
+        ("-5;2", -6.0, -4.0),
+        ("1.1;0.25", 1.25, 1.0),
+        ("-1.1;0.25", -1.25, -1.0),
+        ("1.1;-0.25", 1.25, 1.0),
+        ("-1.1;-0.25", -1.25, -1.0),
+        ("1.25;0.25", 1.25, 1.25),
+        ("-1.25;0.25", -1.25, -1.25),
+        ("0;0.25", 0.0, 0.0),
+        ("0;-0.25", 0.0, 0.0),
+        ("0.1;2", 2.0, 0.0),
+        ("-0.1;2", -2.0, 0.0),
+        ("1234;100", 1300.0, 1200.0),
+        ("TRUE;TRUE", 1.0, 1.0),
+    ] {
+        for (name, expected) in [("CEILING", ceiling), ("FLOOR", floor)] {
+            let formula = format!("={name}({args})");
+            sh.set_raw(&r("A1"), &formula);
+            assert_eq!(num(&sh, "A1"), expected, "{formula}");
+        }
+    }
+}
+
+#[test]
+fn int_multiple_rounding_target_formula_evaluates_and_recalculates() {
+    let mut sh = Sheet::new();
+    sh.set_raw(&r("D3"), "5");
+    sh.set_raw(&r("E3"), "0");
+    sh.set_raw(&r("H1"), "1");
+    let formula = "=-INT(-$D3*(1+E3)/$H$1)*$H$1";
+    sh.set_raw(&r("F3"), formula);
+    assert_eq!(num(&sh, "F3"), 5.0);
+    assert_eq!(sh.raw(&r("F3")), formula);
+    sh.set_raw(&r("D3"), "5.1");
+    assert_eq!(num(&sh, "F3"), 6.0);
+    sh.set_raw(&r("H1"), "0.25");
+    assert_eq!(num(&sh, "F3"), 5.25);
+}
+
+#[test]
+fn int_and_multiple_rounding_validate_arguments_and_propagate_errors() {
+    let mut sh = Sheet::new();
+    for formula in [
+        "=INT()",
+        "=INT(1;2)",
+        r#"=INT("text")"#,
+        r#"=INT("2.9")"#,
+        "=CEILING()",
+        "=CEILING(1)",
+        "=CEILING(1;2;3)",
+        "=FLOOR()",
+        "=FLOOR(1)",
+        "=FLOOR(1;2;3)",
+        r#"=CEILING("text";1)"#,
+        r#"=FLOOR(1;"text")"#,
+        "=CEILING(1;0)",
+        "=FLOOR(-1;0)",
+        "=CEILING(0;0)",
+        "=FLOOR(0;0)",
+    ] {
+        sh.set_raw(&r("A1"), formula);
+        assert_eq!(sh.value(&r("A1")).display(), "#ERR!", "{formula}");
+    }
+    for formula in [
+        "=INT(1/0)",
+        "=CEILING(1/0;1)",
+        "=CEILING(1;1/0)",
+        "=FLOOR(1/0;1)",
+        "=FLOOR(1;1/0)",
+    ] {
+        sh.set_raw(&r("A1"), formula);
+        assert_eq!(sh.value(&r("A1")).display(), "#DIV/0!", "{formula}");
+    }
+}
+
+#[test]
+fn concat_operator_uses_display_strings_and_recalculates() {
+    let mut sh = Sheet::new();
+    sh.set_raw(&r("A1"), "hello");
+    for (formula, expected) in [
+        (r#"="a"&"b""#, "ab"),
+        (r#"=A1&"*""#, "hello*"),
+        ("=1&2", "12"),
+        (r#"=Z99&"x""#, "x"),
+        (r#"="a"&"b"&"c""#, "abc"),
+        ("=TRUE&FALSE", "TRUEFALSE"),
+        (r#"=DATE(2024;1;5)&"!""#, "2024-01-05!"),
+        (r#"="Поставка"&" & "&A1"#, "Поставка & hello"),
+        (r#"="He said ""yes"""&"!""#, "He said \"yes\"!"),
+    ] {
+        sh.set_raw(&r("D1"), formula);
+        assert_eq!(
+            sh.value(&r("D1")),
+            &Value::Text(expected.into()),
+            "{formula}"
+        );
+    }
+    sh.set_raw(&r("D1"), r#"=A1&"*""#);
+    sh.set_raw(&r("A1"), "updated");
+    assert_eq!(sh.value(&r("D1")), &Value::Text("updated*".into()));
+}
+
+#[test]
+fn concat_operator_binds_after_arithmetic_and_before_comparisons() {
+    let mut sh = Sheet::new();
+    sh.set_raw(&r("A1"), "prefix");
+    sh.set_raw(&r("B1"), "2");
+    sh.set_raw(&r("C1"), "3");
+    sh.set_raw(&r("D1"), "=A1&B1+C1");
+    assert_eq!(sh.value(&r("D1")), &Value::Text("prefix5".into()));
+    sh.set_raw(&r("D1"), r#"=A1&B1+C1="prefix5""#);
+    assert_eq!(sh.value(&r("D1")), &Value::Bool(true));
+    sh.set_raw(&r("D1"), "=1+2&3-1");
+    assert_eq!(sh.value(&r("D1")), &Value::Text("32".into()));
+}
+
+#[test]
+fn concat_operator_propagates_first_error_instead_of_stringifying() {
+    let mut sh = Sheet::new();
+    for (formula, expected) in [
+        ("=1/0&UNKNOWN()", "#DIV/0!"),
+        ("=UNKNOWN()&1/0", "#NAME?"),
+        (r#"="x"&(1/0)"#, "#DIV/0!"),
+        (r#"="Поставка"&#REF!"#, "#REF!"),
+        (r#"=IFERROR("x"&(1/0);"fallback")"#, "fallback"),
+    ] {
+        sh.set_raw(&r("A1"), formula);
+        assert_eq!(sh.value(&r("A1")).display(), expected, "{formula}");
+    }
+}
+
+#[test]
+fn vlookup_concat_wildcard_lookup_returns_first_matching_row() {
+    let mut sh = Sheet::new();
+    for (cell, raw) in [
+        ("O63", "AB"),
+        ("A1", "other"),
+        ("C1", "1"),
+        ("A2", "AB-123"),
+        ("C2", "42"),
+        ("A3", "AB-456"),
+        ("C3", "99"),
+    ] {
+        sh.set_raw(&r(cell), raw);
+    }
+    let formula = r#"=VLOOKUP(O63&"*";A1:C3;3;FALSE)"#;
+    sh.set_raw(&r("P63"), formula);
+    assert_eq!(num(&sh, "P63"), 42.0);
+    sh.set_raw(&r("O63"), "other");
+    assert_eq!(num(&sh, "P63"), 1.0);
+    sh.set_raw(&r("O63"), "missing");
+    assert_eq!(sh.value(&r("P63")).display(), "#N/A");
+}
+
+#[test]
+fn row_height_overrides_are_sparse_and_validate_sizes() {
+    let mut sheet = Sheet::new();
+    let default = rustsheet::model::ROW_H_PX;
+    assert_eq!(sheet.row_height(0), default);
+    assert_eq!(sheet.row_height(999999), default);
+    assert!(sheet.row_heights().is_empty());
+    assert!(sheet.set_row_height(7, 72.5));
+    assert_eq!(sheet.row_height(7), 72.5);
+    assert_eq!(sheet.row_height(8), default);
+    assert_eq!(sheet.clone().row_height(7), 72.5);
+    assert!(!sheet.set_row_height(7, 72.5));
+    for height in [0.0, -1.0, f32::NAN, f32::INFINITY] {
+        assert!(!sheet.set_row_height(7, height));
+        assert_eq!(sheet.row_height(7), 72.5);
+    }
+    assert!(!sheet.set_row_height(1_048_576, 40.0));
+    assert!(sheet.set_row_height(7, default));
+    assert!(sheet.row_heights().is_empty());
+    assert!(sheet.set_row_height(8, 1000.0));
+    assert_eq!(sheet.row_height(8), rustsheet::model::MAX_ROW_H_PX);
+    assert_eq!(sheet.max_row(), 0);
+    assert_eq!(sheet.iter_cells().count(), 0);
+}
+
+#[test]
+fn row_heights_follow_insert_delete_rows_but_not_columns() {
+    let mut sheet = Sheet::new();
+    sheet.set_row_height(2, 80.0);
+    sheet.set_row_height(4, 100.0);
+    sheet.insert_row(2);
+    assert_eq!(sheet.row_height(2), rustsheet::model::ROW_H_PX);
+    assert_eq!(sheet.row_height(3), 80.0);
+    assert_eq!(sheet.row_height(5), 100.0);
+    sheet.delete_row(3);
+    assert_eq!(sheet.row_height(3), rustsheet::model::ROW_H_PX);
+    assert_eq!(sheet.row_height(4), 100.0);
+    sheet.insert_col(0);
+    sheet.delete_col(0);
+    assert_eq!(sheet.row_height(4), 100.0);
+    assert_eq!(sheet.row_heights().len(), 1);
+}
