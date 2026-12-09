@@ -11,12 +11,45 @@ enum Edit {
         style: Option<(Option<Style>, Option<Style>)>,
     },
     /// whole-sheet structural change (insert/delete row/col) — the cell
-    /// map was rebuilt, so snapshots are the only sane inverse
-    Sheet { before: Sheet, after: Sheet },
+    /// map was rebuilt, so snapshots are the only sane inverse. Column
+    /// widths live outside `Sheet` (in the app), so they ride along as
+    /// their own snapshots or an undo would desync them.
+    Sheet {
+        before: Sheet,
+        after: Sheet,
+        before_w: Vec<f32>,
+        after_w: Vec<f32>,
+    },
+    /// one column-resize drag — recorded once on release so per-frame
+    /// pointer deltas don't flood the stack
+    Width { col: usize, old: f32, new: f32 },
     /// several cell edits grouped as one undo step (paste, fill, delete,
     /// range restyle). Undo applies them in reverse order — a cut-paste
     /// can touch a cell twice, so last-write must restore first.
     Batch(Vec<Edit>),
+}
+
+impl Edit {
+    /// One-line description for the undo/redo tooltip.
+    fn describe(&self) -> String {
+        match self {
+            Edit::Cell { cell, style, .. } => {
+                if style.is_some() {
+                    format!("formatting of {cell}")
+                } else {
+                    format!("typing in {cell}")
+                }
+            }
+            Edit::Sheet { .. } => "row/column change".into(),
+            Edit::Width { col, .. } => {
+                format!("width of column {}", CellRef::col_name(*col as u32))
+            }
+            Edit::Batch(edits) => match edits.as_slice() {
+                [single] => single.describe(),
+                _ => format!("edit of {} cells", edits.len()),
+            },
+        }
+    }
 }
 
 /// Linear undo/redo stack of cell edits.
@@ -103,32 +136,75 @@ impl UndoStack {
     /// Record a whole-sheet transformation (insert/delete row/col) as
     /// one undo step. Called AFTER the op was applied — `before` is a
     /// clone taken beforehand (Arc raws keep both snapshots cheap).
-    pub fn record_sheet(&mut self, before: &Sheet, after: &Sheet) {
+    /// `before_w`/`after_w` are the column-width table snapshots.
+    pub fn record_sheet(
+        &mut self,
+        before: &Sheet,
+        after: &Sheet,
+        before_w: &[f32],
+        after_w: &[f32],
+    ) {
         self.push_edit(Edit::Sheet {
             before: before.clone(),
             after: after.clone(),
+            before_w: before_w.to_vec(),
+            after_w: after_w.to_vec(),
         });
     }
 
-    pub fn undo(&mut self, sheet: &mut Sheet) -> bool {
+    /// Record a finished column resize (`old` = width when the drag
+    /// started, `new` = width at release). No-ops return false.
+    pub fn record_width(&mut self, col: usize, old: f32, new: f32) -> bool {
+        if old == new {
+            return false;
+        }
+        self.push_edit(Edit::Width { col, old, new });
+        true
+    }
+
+    pub fn can_undo(&self) -> bool {
+        !self.undo.is_empty()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        !self.redo.is_empty()
+    }
+
+    /// "typing in B3", "formatting of A1"… for the button tooltip.
+    pub fn undo_desc(&self) -> Option<String> {
+        self.undo.last().map(Edit::describe)
+    }
+
+    pub fn redo_desc(&self) -> Option<String> {
+        self.redo.last().map(Edit::describe)
+    }
+
+    pub fn undo(&mut self, sheet: &mut Sheet, widths: &mut [f32]) -> bool {
         let Some(e) = self.undo.pop() else {
             return false;
         };
-        Self::undo_edit(&e, sheet);
+        Self::undo_edit(&e, sheet, widths);
         self.redo.push(e);
         true
     }
 
-    pub fn redo(&mut self, sheet: &mut Sheet) -> bool {
+    pub fn redo(&mut self, sheet: &mut Sheet, widths: &mut [f32]) -> bool {
         let Some(e) = self.redo.pop() else {
             return false;
         };
-        Self::redo_edit(&e, sheet);
+        Self::redo_edit(&e, sheet, widths);
         self.undo.push(e);
         true
     }
 
-    fn undo_edit(e: &Edit, sheet: &mut Sheet) {
+    /// Copy as much of `src` as fits into `dst` — the app's width
+    /// table is fixed-length, snapshots may differ after col ops.
+    fn restore_widths(dst: &mut [f32], src: &[f32]) {
+        let n = dst.len().min(src.len());
+        dst[..n].copy_from_slice(&src[..n]);
+    }
+
+    fn undo_edit(e: &Edit, sheet: &mut Sheet, widths: &mut [f32]) {
         match e {
             Edit::Cell {
                 cell,
@@ -141,16 +217,26 @@ impl UndoStack {
                     sheet.set_style(cell, *old);
                 }
             }
-            Edit::Sheet { before, .. } => *sheet = before.clone(),
+            Edit::Sheet {
+                before, before_w, ..
+            } => {
+                *sheet = before.clone();
+                Self::restore_widths(widths, before_w);
+            }
+            Edit::Width { col, old, .. } => {
+                if let Some(w) = widths.get_mut(*col) {
+                    *w = *old;
+                }
+            }
             Edit::Batch(edits) => {
                 for e in edits.iter().rev() {
-                    Self::undo_edit(e, sheet);
+                    Self::undo_edit(e, sheet, widths);
                 }
             }
         }
     }
 
-    fn redo_edit(e: &Edit, sheet: &mut Sheet) {
+    fn redo_edit(e: &Edit, sheet: &mut Sheet, widths: &mut [f32]) {
         match e {
             Edit::Cell {
                 cell,
@@ -163,10 +249,18 @@ impl UndoStack {
                     sheet.set_style(cell, *new);
                 }
             }
-            Edit::Sheet { after, .. } => *sheet = after.clone(),
+            Edit::Sheet { after, after_w, .. } => {
+                *sheet = after.clone();
+                Self::restore_widths(widths, after_w);
+            }
+            Edit::Width { col, new, .. } => {
+                if let Some(w) = widths.get_mut(*col) {
+                    *w = *new;
+                }
+            }
             Edit::Batch(edits) => {
                 for e in edits {
-                    Self::redo_edit(e, sheet);
+                    Self::redo_edit(e, sheet, widths);
                 }
             }
         }

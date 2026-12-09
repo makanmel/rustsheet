@@ -19,6 +19,7 @@ fn xlsx_round_trip() {
             bold: true,
             italic: true,
             font: Some(0), // Consolas
+            font_size: Some(14.0),
             text_color: Some([255, 0, 0]),
             fill_color: Some([255, 255, 0]),
             align: Some(HAlign::Center),
@@ -52,9 +53,18 @@ fn xlsx_round_trip() {
     );
 
     let path = std::env::temp_dir().join("rustsheet_roundtrip.xlsx");
-    xlsx_io::save_file(&sheet, &path).unwrap();
-    let loaded = xlsx_io::load_file(&path).unwrap();
+    let widths: Vec<f32> = vec![120.0, 60.0];
+    xlsx_io::save_file(&path, &[("First", &sheet, widths.as_slice())]).unwrap();
+    let book = xlsx_io::load_file(&path).unwrap();
     std::fs::remove_file(&path).ok();
+
+    assert_eq!(book.len(), 1);
+    assert_eq!(book[0].0, "First");
+    let (loaded, loaded_widths) = (&book[0].1, &book[0].2);
+
+    // column widths survive the round trip (±1px of the px→char→px math)
+    assert!((loaded_widths[0] - 120.0).abs() <= 1.0);
+    assert!((loaded_widths[1] - 60.0).abs() <= 1.0);
 
     assert_eq!(loaded.raw(&r("A1")), "10");
     assert_eq!(loaded.raw(&r("B1")), "hello");
@@ -102,9 +112,37 @@ fn xlsx_dates_come_back_as_dates() {
     assert_eq!(sheet.value(&r("A1")).display(), "2026-12-04");
 
     let path = std::env::temp_dir().join("rustsheet_dates.xlsx");
-    xlsx_io::save_file(&sheet, &path).unwrap();
-    let loaded = xlsx_io::load_file(&path).unwrap();
+    xlsx_io::save_file(&path, &[("S", &sheet, &[])]).unwrap();
+    let book = xlsx_io::load_file(&path).unwrap();
     std::fs::remove_file(&path).ok();
+    let loaded = &book[0].1;
 
     assert_eq!(loaded.value(&r("A1")).display(), "2026-12-04");
+}
+
+#[test]
+fn xlsx_multi_sheet_round_trip() {
+    // every worksheet keeps its cells and its own column widths
+    let mut a = Sheet::new();
+    a.set_raw(&r("A1"), "10");
+    let mut b = Sheet::new();
+    b.set_raw(&r("B2"), "hello");
+
+    let (wa, wb) = (vec![150.0], vec![80.0]);
+    let path = std::env::temp_dir().join("rustsheet_multi.xlsx");
+    xlsx_io::save_file(
+        &path,
+        &[("Alpha", &a, wa.as_slice()), ("Beta", &b, wb.as_slice())],
+    )
+    .unwrap();
+    let book = xlsx_io::load_file(&path).unwrap();
+    std::fs::remove_file(&path).ok();
+
+    assert_eq!(book.len(), 2);
+    assert_eq!(book[0].0, "Alpha");
+    assert_eq!(book[1].0, "Beta");
+    assert_eq!(book[0].1.raw(&r("A1")), "10");
+    assert_eq!(book[1].1.raw(&r("B2")), "hello");
+    assert!((book[0].2[0] - 150.0).abs() <= 1.0);
+    assert!((book[1].2[0] - 80.0).abs() <= 1.0);
 }

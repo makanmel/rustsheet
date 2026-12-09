@@ -38,6 +38,29 @@ fn value_display() {
     assert_eq!(Value::Bool(true).display(), "TRUE");
     assert_eq!(Value::Bool(false).display(), "FALSE");
     assert_eq!(Value::Error("#DIV/0!".into()).display(), "#DIV/0!");
+    // f64 accumulation noise must not leak into the display — Excel
+    // caps at 15 significant digits, so 9.24+27.74*4+1.24 shows 93.7
+    assert_eq!(Value::Number(93.69999999999999).display(), "93.7");
+    assert_eq!(Value::Number(0.1 + 0.2).display(), "0.3");
+    // real precision still comes through
+    assert_eq!(Value::Number(0.125).display(), "0.125");
+    assert_eq!(Value::Number(1234567.89).display(), "1234567.89");
+}
+
+#[test]
+fn numfmt_presets_roundtrip() {
+    // each dropdown preset's xlsx code must parse back to itself —
+    // a format the UI offers can't round-trip unsupported
+    for group in NumFmt::PRESET_GROUPS {
+        for f in *group {
+            assert_eq!(
+                rustsheet::xlsx_io::parse_fmt_code(&f.xlsx_code()),
+                Some(*f),
+                "{:?}",
+                f
+            );
+        }
+    }
 }
 
 #[test]

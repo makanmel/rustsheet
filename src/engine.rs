@@ -1,5 +1,5 @@
 use crate::formula::{CmpOp, Expr, GridOp, adjust_ref, parse_formula};
-use crate::model::{CellRef, Style, Value};
+use crate::model::{CellRef, Style, Value, civil_from_days, days_from_civil, days_in_month};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::sync::Arc;
 
@@ -23,6 +23,11 @@ pub struct Sheet {
     /// bounding box for CSV/navigation
     max_col: u32,
     max_row: u32,
+    /// value snapshots of other sheets for `Sheet2!A1` refs, keyed by
+    /// UPPERCASE sheet name. Refreshed by the app on every tab switch;
+    /// a stale map just means stale cross-sheet reads until the next
+    /// refresh (cross-sheet cycles are not detected — see set_extern).
+    extern_sheets: FxHashMap<String, FxHashMap<CellRef, Value>>,
 }
 
 impl Sheet {
@@ -96,6 +101,24 @@ impl Sheet {
     }
 
     pub fn finish_bulk(&mut self) {
+        self.recalc();
+    }
+
+    /// Install the cross-sheet value map and re-evaluate. `self_name`
+    /// lets a sheet also reference itself by name (`Sheet1!A1` inside
+    /// Sheet1), like Excel. `others` are the workbook's parked sheets.
+    pub fn set_extern(&mut self, self_name: &str, others: &[(&str, &Sheet)]) {
+        let snapshot = |s: &Sheet| {
+            s.iter_cells()
+                .map(|(r, c)| (*r, c.value.clone()))
+                .collect::<FxHashMap<CellRef, Value>>()
+        };
+        self.extern_sheets.clear();
+        self.extern_sheets
+            .insert(self_name.to_uppercase(), snapshot(self));
+        for (n, s) in others {
+            self.extern_sheets.insert(n.to_uppercase(), snapshot(s));
+        }
         self.recalc();
     }
 
@@ -261,9 +284,20 @@ impl Sheet {
             Expr::Str(s) => Value::Text(s.clone()),
             Expr::Bool(b) => Value::Bool(*b),
             Expr::DateLit(d) => Value::Date(*d),
-            Expr::Cell(r) => self.eval_cell(r, memo, visiting, stack),
-            Expr::Range(..) => Value::Error("#ERR!".into()), // range outside func
+            Expr::Cell(r) => self.eval_cell(&r.cell, memo, visiting, stack),
+            // a sheet ref reads the named sheet's cached value — the map
+            // was snapshotted by set_extern, so it does not recurse here
+            Expr::SheetCell(name, r) => self
+                .extern_sheets
+                .get(&name.to_uppercase())
+                .and_then(|m| m.get(&r.cell))
+                .cloned()
+                .unwrap_or(Value::Empty),
+            Expr::Range(..) | Expr::SheetRange(..) => {
+                Value::Error("#ERR!".into()) // range outside func
+            }
             Expr::ErrRef => Value::Error("#REF!".into()),
+            Expr::Empty => Value::Empty,
             Expr::Neg(inner) => {
                 let v = self.eval_expr(inner, memo, visiting, stack);
                 match v.as_num() {
@@ -322,7 +356,7 @@ impl Sheet {
             (Arith::Sub, Value::Date(a), Value::Date(b)) => return Value::Number((a - b) as f64),
             _ => {}
         }
-        let (Some(x), Some(y)) = (va.as_num(), vb.as_num()) else {
+        let (Some(x), Some(y)) = (Self::arith_num(&va), Self::arith_num(&vb)) else {
             return Value::Error("#ERR!".into());
         };
         match op {
@@ -339,6 +373,24 @@ impl Sheet {
         }
     }
 
+    /// Operand coercion for +-*/ — like `Value::as_num`, but text also
+    /// gets a try: Excel parses numeric-looking text in arithmetic, and
+    /// a blank/whitespace string acts as 0 so `=B1*C1-D1` over a stray
+    /// space or empty-string cell doesn't die with #ERR!.
+    fn arith_num(v: &Value) -> Option<f64> {
+        match v {
+            Value::Text(t) => {
+                let t = t.trim();
+                if t.is_empty() {
+                    Some(0.0)
+                } else {
+                    t.parse::<f64>().ok()
+                }
+            }
+            _ => v.as_num(),
+        }
+    }
+
     fn eval_func(
         &self,
         name: &str,
@@ -347,6 +399,8 @@ impl Sheet {
         visiting: &mut FxHashSet<CellRef>,
         stack: &mut Vec<CellRef>,
     ) -> Value {
+        // Excel spells it AVERAGE — same function as AVG
+        let name = if name == "AVERAGE" { "AVG" } else { name };
         // scalar/logical functions — eager args, no ranges
         match name {
             "IF" => {
@@ -423,6 +477,87 @@ impl Sheet {
                 let m = 10f64.powi(digits as i32);
                 return Value::Number((n * m).round() / m);
             }
+            // SUMIF(range, criteria[, sum_range]) / COUNTIF(range, criteria).
+            // Criteria cells matching `crit` map by offset onto sum_range's
+            // top-left — Excel aligns them cell-for-cell, not by intersection.
+            "SUMIF" | "COUNTIF" => {
+                let arg_box = |e: &Expr| -> Option<(CellRef, CellRef)> {
+                    match e {
+                        Expr::Range(a, b) => Some((a.cell, b.cell)),
+                        Expr::Cell(r) => Some((r.cell, r.cell)),
+                        _ => None,
+                    }
+                };
+                let want = if name == "SUMIF" { 2..=3 } else { 2..=2 };
+                let Some((ca, cb)) = args.first().and_then(arg_box) else {
+                    return Value::Error("#ERR!".into());
+                };
+                if !want.contains(&args.len()) {
+                    return Value::Error("#ERR!".into());
+                }
+                let sum_box = if name == "SUMIF" && args.len() == 3 {
+                    match arg_box(&args[2]) {
+                        Some(b) => b,
+                        None => return Value::Error("#ERR!".into()),
+                    }
+                } else {
+                    (ca, cb) // no sum_range → sum the tested cells
+                };
+                let cv = self.eval_expr(&args[1], memo, visiting, stack);
+                if let Value::Error(_) = cv {
+                    return cv;
+                }
+                let crit = Criterion::of(&cv);
+                let (mut hits, mut total) = (0usize, 0.0);
+                let (row0, row1) = (ca.row.min(cb.row), ca.row.max(cb.row));
+                let (col0, col1) = (ca.col.min(cb.col), ca.col.max(cb.col));
+                let (sa, sb) = sum_box;
+                let (srow0, srow1) = (sa.row.min(sb.row), sa.row.max(sb.row));
+                let (scol0, scol1) = (sa.col.min(sb.col), sa.col.max(sb.col));
+                for row in row0..=row1 {
+                    for col in col0..=col1 {
+                        let v = self.eval_cell(&CellRef { col, row }, memo, visiting, stack);
+                        if let Value::Error(_) = v {
+                            return v;
+                        }
+                        if !crit.matches(&v) {
+                            continue;
+                        }
+                        hits += 1;
+                        if name == "SUMIF" {
+                            // aligned cell inside the sum range — offsets
+                            // outside its box sum nothing
+                            let sc = CellRef {
+                                col: scol0 + (col - col0),
+                                row: srow0 + (row - row0),
+                            };
+                            if sc.col >= scol0
+                                && sc.col <= scol1
+                                && sc.row >= srow0
+                                && sc.row <= srow1
+                            {
+                                let sv = self.eval_cell(&sc, memo, visiting, stack);
+                                if let Value::Error(_) = sv {
+                                    return sv;
+                                }
+                                if let Some(n) = sv.as_num() {
+                                    total += n;
+                                }
+                            }
+                        }
+                    }
+                }
+                return Value::Number(if name == "COUNTIF" {
+                    hits as f64
+                } else {
+                    total
+                });
+            }
+            // date & financial scalar functions — eager args
+            "DATE" | "YEAR" | "MONTH" | "DAY" | "TODAY" | "EDATE" | "DATEDIF" | "DATEIF"
+            | "PMT" => {
+                return self.eval_date_fin(name, args, memo, visiting, stack);
+            }
             _ => {}
         }
 
@@ -432,34 +567,62 @@ impl Sheet {
         let mut vals: Vec<f64> = Vec::new();
         let mut nonempty: usize = 0;
         for arg in args {
-            if let Expr::Range(a, b) = arg {
-                for row in a.row.min(b.row)..=a.row.max(b.row) {
-                    for col in a.col.min(b.col)..=a.col.max(b.col) {
-                        let v = self.eval_cell(&CellRef { col, row }, memo, visiting, stack);
-                        match v {
-                            Value::Error(_) => return v,
-                            _ if v.is_aggregate_member() => {
-                                vals.push(v.as_num().unwrap());
-                                nonempty += 1;
-                            }
-                            Value::Empty => {}
-                            _ => nonempty += 1, // text counts for COUNTA only
-                        }
-                    }
-                }
-            } else {
-                let v = self.eval_expr(arg, memo, visiting, stack);
+            // a range can live on another sheet — read its cached values
+            let ext = |name: &str, r: &CellRef| {
+                self.extern_sheets
+                    .get(&name.to_uppercase())
+                    .and_then(|m| m.get(r))
+                    .cloned()
+                    .unwrap_or(Value::Empty)
+            };
+            let mut push = |v: Value| -> Result<(), Value> {
                 match v {
-                    Value::Error(_) => return v,
+                    Value::Error(_) => Err(v),
                     _ if v.is_aggregate_member() => {
                         vals.push(v.as_num().unwrap());
                         nonempty += 1;
+                        Ok(())
                     }
-                    Value::Empty => {}
-                    // bare text argument: COUNTA counts it; other aggregates #ERR!
-                    Value::Text(_) if name == "COUNTA" => nonempty += 1,
-                    Value::Text(_) => return Value::Error("#ERR!".into()),
-                    _ => {}
+                    Value::Empty => Ok(()),
+                    _ => {
+                        nonempty += 1; // text counts for COUNTA only
+                        Ok(())
+                    }
+                }
+            };
+            match arg {
+                Expr::Range(a, b) => {
+                    for row in a.cell.row.min(b.cell.row)..=a.cell.row.max(b.cell.row) {
+                        for col in a.cell.col.min(b.cell.col)..=a.cell.col.max(b.cell.col) {
+                            let v = self.eval_cell(&CellRef { col, row }, memo, visiting, stack);
+                            if let Err(e) = push(v) {
+                                return e;
+                            }
+                        }
+                    }
+                }
+                Expr::SheetRange(name, a, b) => {
+                    for row in a.cell.row.min(b.cell.row)..=a.cell.row.max(b.cell.row) {
+                        for col in a.cell.col.min(b.cell.col)..=a.cell.col.max(b.cell.col) {
+                            let v = ext(name, &CellRef { col, row });
+                            if let Err(e) = push(v) {
+                                return e;
+                            }
+                        }
+                    }
+                }
+                _ => {
+                    let v = self.eval_expr(arg, memo, visiting, stack);
+                    match v {
+                        Value::Error(_) => return v,
+                        Value::Text(_) if name == "COUNTA" => nonempty += 1,
+                        Value::Text(_) => return Value::Error("#ERR!".into()),
+                        _ => {
+                            if let Err(e) = push(v) {
+                                return e;
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -482,6 +645,168 @@ impl Sheet {
             _ => unreachable!(),
         }
     }
+
+    /// DATE / YEAR / MONTH / DAY / TODAY / EDATE / DATEDIF (DATEIF) / PMT.
+    /// All args are eager; every numeric slot coerces through as_num so
+    /// an `Expr::Empty` slot acts as 0 (Excel semantics).
+    fn eval_date_fin(
+        &self,
+        name: &str,
+        args: &[Expr],
+        memo: &mut FxHashMap<CellRef, Value>,
+        visiting: &mut FxHashSet<CellRef>,
+        stack: &mut Vec<CellRef>,
+    ) -> Value {
+        let vals: Vec<Value> = args
+            .iter()
+            .map(|a| self.eval_expr(a, memo, visiting, stack))
+            .collect();
+        if let Some(e) = vals.iter().find(|v| matches!(v, Value::Error(_))) {
+            return e.clone();
+        }
+        let num = |i: usize| vals.get(i).and_then(|v| v.as_num());
+        // Date keeps the serial; everything else truncates like Excel
+        let serial = |v: &Value| -> Option<i64> {
+            match v {
+                Value::Date(d) => Some(*d),
+                _ => v.as_num().map(|n| n.trunc() as i64),
+            }
+        };
+        match name {
+            "TODAY" => {
+                if !args.is_empty() {
+                    return Value::Error("#ERR!".into());
+                }
+                Value::Date(today_days())
+            }
+            "DATE" => {
+                if args.len() != 3 {
+                    return Value::Error("#ERR!".into());
+                }
+                let (Some(y), Some(m), Some(d)) = (num(0), num(1), num(2)) else {
+                    return Value::Error("#ERR!".into());
+                };
+                // Excel normalizes overflow: month 13 → next January,
+                // day 32 → next month
+                let m0 = (m as i64) - 1;
+                let y = (y as i64) + m0.div_euclid(12);
+                let m = m0.rem_euclid(12) + 1;
+                Value::Date(days_from_civil(y, m, 1) + (d as i64) - 1)
+            }
+            "YEAR" | "MONTH" | "DAY" => {
+                let Some(s) = vals.first().and_then(serial) else {
+                    return Value::Error("#ERR!".into());
+                };
+                if args.len() != 1 {
+                    return Value::Error("#ERR!".into());
+                }
+                let (y, m, d) = civil_from_days(s);
+                Value::Number(match name {
+                    "YEAR" => y,
+                    "MONTH" => m,
+                    _ => d,
+                } as f64)
+            }
+            "EDATE" => {
+                if args.len() != 2 {
+                    return Value::Error("#ERR!".into());
+                }
+                let (Some(s), Some(mo)) = (vals.first().and_then(serial), num(1)) else {
+                    return Value::Error("#ERR!".into());
+                };
+                let (y, m, d) = civil_from_days(s);
+                let m0 = m - 1 + mo as i64;
+                let (y, m) = (y + m0.div_euclid(12), m0.rem_euclid(12) + 1);
+                // Excel clamps the day to the target month end:
+                // EDATE(2024-01-31, 1) → Feb 29, not Mar 2
+                let d = d.min(days_in_month(y, m));
+                Value::Date(days_from_civil(y, m, d))
+            }
+            "DATEDIF" | "DATEIF" => {
+                if args.len() != 3 {
+                    return Value::Error("#ERR!".into());
+                }
+                let (Some(a), Some(b)) = (serial(&vals[0]), serial(&vals[1])) else {
+                    return Value::Error("#ERR!".into());
+                };
+                match &vals[2] {
+                    Value::Text(u) => datedif(a, b, u),
+                    _ => Value::Error("#ERR!".into()),
+                }
+            }
+            "PMT" => {
+                if !(3..=5).contains(&args.len()) {
+                    return Value::Error("#ERR!".into());
+                }
+                let (Some(rate), Some(nper), Some(pv)) = (num(0), num(1), num(2)) else {
+                    return Value::Error("#ERR!".into());
+                };
+                let fv = num(3).unwrap_or(0.0);
+                let when = num(4).unwrap_or(0.0);
+                if nper == 0.0 {
+                    return Value::Error("#DIV/0!".into());
+                }
+                if rate == 0.0 {
+                    return Value::Number(-(pv + fv) / nper);
+                }
+                let f = (1.0 + rate).powf(nper);
+                Value::Number(-(pv * f + fv) * rate / ((1.0 + rate * when) * (f - 1.0)))
+            }
+            _ => unreachable!(),
+        }
+    }
+}
+
+/// Whole days since the epoch for the system clock (no chrono dep).
+fn today_days() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| (d.as_secs() / 86400) as i64)
+        .unwrap_or(0)
+}
+
+/// DATEDIF(start, end, unit) — Excel's undocumented age helper.
+/// Units: "D" days, "M" whole months, "Y" whole years, "MD" days
+/// ignoring months/years, "YM" months ignoring years, "YD" days
+/// ignoring years. Dates are serial days; end must be ≥ start.
+fn datedif(a: i64, b: i64, unit: &str) -> Value {
+    if b < a {
+        return Value::Error("#NUM!".into());
+    }
+    let (ay, am, ad) = civil_from_days(a);
+    let (by, bm, bd) = civil_from_days(b);
+    let months = (by - ay) * 12 + (bm - am) - i64::from(bd < ad);
+    match unit.to_uppercase().as_str() {
+        "D" => Value::Number((b - a) as f64),
+        "M" => Value::Number(months as f64),
+        "Y" => Value::Number((months.div_euclid(12)) as f64),
+        "YM" => Value::Number(months.rem_euclid(12) as f64),
+        "MD" => {
+            let n = if bd >= ad {
+                bd - ad
+            } else {
+                // wrap: a's month length minus a's day, plus b's day —
+                // borrowing from the month that ended before `b`
+                let (py, pm) = if bm == 1 { (by - 1, 12) } else { (by, bm - 1) };
+                days_in_month(py, pm) - ad + bd
+            };
+            Value::Number(n as f64)
+        }
+        "YD" => {
+            // a's last anniversary at or before b — b may be in the same
+            // month as a, so the base can be by or by-1
+            let base = {
+                let clamp = |y: i64| days_from_civil(y, am, ad.min(days_in_month(y, am)));
+                if clamp(by) <= b {
+                    clamp(by)
+                } else {
+                    clamp(by - 1)
+                }
+            };
+            Value::Number((b - base) as f64)
+        }
+        _ => Value::Error("#ERR!".into()),
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -490,6 +815,111 @@ enum Arith {
     Sub,
     Mul,
     Div,
+}
+
+/// A SUMIF/COUNTIF criterion parsed from a cell value or literal:
+/// numbers compare numerically, text compares case-insensitively with
+/// `*`/`?` wildcards on `=`/`<>` and lexicographically on orderings.
+enum Criterion {
+    Num(CmpOp, f64),
+    Txt(CmpOp, String),
+}
+
+/// Split a criteria string's leading comparison operator.
+/// `">=5"` → `(Ge, "5")`, `"<>x"` → `(Ne, "x")`, plain → None.
+fn crit_prefix(s: &str) -> Option<(CmpOp, &str)> {
+    [
+        (CmpOp::Ge, ">="),
+        (CmpOp::Le, "<="),
+        (CmpOp::Ne, "<>"),
+        (CmpOp::Gt, ">"),
+        (CmpOp::Lt, "<"),
+        (CmpOp::Eq, "="),
+    ]
+    .into_iter()
+    .find_map(|(op, p)| s.strip_prefix(p).map(|rest| (op, rest)))
+}
+
+impl Criterion {
+    /// `of` never fails — Excel treats any value as a valid criterion
+    /// (an unmatched kind just selects nothing).
+    fn of(v: &Value) -> Criterion {
+        match v {
+            Value::Number(n) => Criterion::Num(CmpOp::Eq, *n),
+            Value::Date(d) => Criterion::Num(CmpOp::Eq, *d as f64),
+            Value::Bool(b) => Criterion::Txt(CmpOp::Eq, if *b { "TRUE" } else { "FALSE" }.into()),
+            Value::Text(s) => match crit_prefix(s) {
+                Some((op, rest)) => rest
+                    .parse::<f64>()
+                    .map(|n| Criterion::Num(op, n))
+                    .unwrap_or_else(|_| Criterion::Txt(op, rest.into())),
+                None => s
+                    .parse::<f64>()
+                    .map(|n| Criterion::Num(CmpOp::Eq, n))
+                    .unwrap_or_else(|_| Criterion::Txt(CmpOp::Eq, s.clone())),
+            },
+            _ => Criterion::Txt(CmpOp::Ne, "".into()), // Empty/Error → match nothing
+        }
+    }
+
+    fn matches(&self, v: &Value) -> bool {
+        let ord = |op: &CmpOp, c: std::cmp::Ordering| match op {
+            CmpOp::Eq => c == std::cmp::Ordering::Equal,
+            CmpOp::Ne => c != std::cmp::Ordering::Equal,
+            CmpOp::Lt => c == std::cmp::Ordering::Less,
+            CmpOp::Le => c != std::cmp::Ordering::Greater,
+            CmpOp::Gt => c == std::cmp::Ordering::Greater,
+            CmpOp::Ge => c != std::cmp::Ordering::Less,
+        };
+        match (self, v) {
+            (Criterion::Num(op, n), _) => v
+                .as_num()
+                .is_some_and(|x| ord(op, x.partial_cmp(n).unwrap_or(std::cmp::Ordering::Greater))),
+            (Criterion::Txt(op, pat), Value::Text(s)) => match op {
+                // wildcard equality on text; ordering ops compare literally
+                CmpOp::Eq => wild_match(&pat.to_lowercase(), &s.to_lowercase()),
+                CmpOp::Ne => !wild_match(&pat.to_lowercase(), &s.to_lowercase()),
+                _ => ord(op, s.to_lowercase().cmp(&pat.to_lowercase())),
+            },
+            (Criterion::Txt(op, pat), Value::Bool(b)) => {
+                let name = if *b { "true" } else { "false" };
+                match op {
+                    CmpOp::Eq => wild_match(&pat.to_lowercase(), name),
+                    CmpOp::Ne => !wild_match(&pat.to_lowercase(), name),
+                    _ => false,
+                }
+            }
+            _ => false, // empty, error, wrong kind — Excel skips them
+        }
+    }
+}
+
+/// Excel-style wildcard match: `*` any run, `?` one char (already
+/// lowercased by the caller).
+fn wild_match(pat: &str, s: &str) -> bool {
+    let p: Vec<char> = pat.chars().collect();
+    let t: Vec<char> = s.chars().collect();
+    let (mut i, mut j, mut star, mut mark) = (0, 0, usize::MAX, 0);
+    while j < t.len() {
+        if i < p.len() && (p[i] == '?' || p[i] == t[j]) {
+            i += 1;
+            j += 1;
+        } else if i < p.len() && p[i] == '*' {
+            star = i;
+            mark = j;
+            i += 1;
+        } else if star != usize::MAX {
+            i = star + 1;
+            mark += 1;
+            j = mark;
+        } else {
+            return false;
+        }
+    }
+    while i < p.len() && p[i] == '*' {
+        i += 1;
+    }
+    i == p.len()
 }
 
 impl Value {
@@ -513,6 +943,17 @@ impl Value {
 }
 
 fn compare(op: CmpOp, a: &Value, b: &Value) -> Option<bool> {
+    // Empty coerces to "" against text (Excel: `=A1=""` is true for a
+    // blank cell); against numbers/bool/date it coerces via as_num → 0
+    match (a, b) {
+        (Value::Empty, Value::Text(_)) => {
+            return compare(op, &Value::Text(String::new()), b);
+        }
+        (Value::Text(_), Value::Empty) => {
+            return compare(op, a, &Value::Text(String::new()));
+        }
+        _ => {}
+    }
     // numeric-ish compare via as_num
     if let (Some(x), Some(y)) = (a.as_num(), b.as_num()) {
         let ord = x.partial_cmp(&y)?;

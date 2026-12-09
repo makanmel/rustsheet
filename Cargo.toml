@@ -1,6 +1,6 @@
 [package]
 name = "rustsheet"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 
 [dependencies]
@@ -10,4 +10,5 @@ quick-xml = "0.42.0"
 rfd = "0.15"
 rust_xlsxwriter = "0.105.0"
 rustc-hash = "2"
+ttf-parser = "0.25"
 zip = "9.9.0"

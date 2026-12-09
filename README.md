@@ -1,8 +1,8 @@
 # RustSheet
 
 A lightweight desktop spreadsheet written in Rust with [egui](https://github.com/emilk/egui).
-One sheet, CSV & XLSX persistence, Excel-style formulas — built TDD-first: the engine/model
-is covered by unit tests and the UI is a thin shell on top.
+Multi-tab workbooks, CSV & XLSX persistence, Excel-style formulas — built TDD-first: the
+engine/model is covered by unit tests and the UI is a thin shell on top.
 
 ![Rust](https://img.shields.io/badge/rust-%23000000.svg?logo=rust&logoColor=white)
 
@@ -10,14 +10,23 @@ is covered by unit tests and the UI is a thin shell on top.
 
 - **Virtualized grid** — 1M rows × 702 columns (`ZZ`), sticky headers, custom scrollbars,
   Excel-like light theme.
-- **Formulas** — `=A1+B2`, ranges, `SUM`/`AVG`/`MIN`/`MAX`, comparisons, `;` argument
-  separator. Circular references report `#CYCLE!` and propagate to dependents.
+- **Formulas** — `=A1+B2`, ranges, `SUM`/`AVG`/`MIN`/`MAX`, `IF`, `AND`/`OR`/`NOT`,
+  `COUNT`/`COUNTA`, `ABS`/`ROUND`, comparisons, `;` argument separator, postfix `%`.
+  Cross-sheet refs `Sheet2!A1` / `'My Sheet'!A1` / `2022!B367:2022!B372`. Blank and
+  numeric-looking text coerce in arithmetic like Excel. Circular references report
+  `#CYCLE!` and propagate to dependents.
+- **Formula editing** — formula bar + name box, `F4` cycles `$` anchors under the
+  caret, referenced cells get Excel-style colored outlines while you type.
 - **Typed values** — numbers, `TRUE`/`FALSE`, dates (`YYYY-MM-DD`), text, plus
   `#ERR!`/`#REF!`/`#DIV/0!`/`#NAME?`/`#CYCLE!` errors. Scientific notation display
-  (`6.74E+97`) for extreme magnitudes.
-- **Cell styles** — bold/italic, font family, text/fill colors, left/center/right
-  alignment, and number formats (`0`, `0.00`, `0%`, `0.0%`, `yyyy-mm-dd`). Styled-but-empty
-  cells are preserved, including through XLSX round-trips.
+  (`6.74E+97`) for extreme magnitudes; 15-significant-digit display suppresses f64 noise.
+- **Cell styles** — bold/italic, font family (system fonts, scanned in the background),
+  text/fill colors, left/center/right alignment, and number formats (`0`, `0.00`,
+  `#,##0.00`, `$`/`€`/`£`/`₴` currency, `0%`, `0.0%`, `yyyy-mm-dd`, free-text Excel
+  codes) plus `.0+`/`.0-` decimal stepper buttons. Styled-but-empty cells are
+  preserved, including through XLSX round-trips.
+- **Multi-tab** — `+` adds a sheet, double-click a tab renames it; all sheets
+  persist in a single `.xlsx`.
 - **Selection** — single cell, drag/Shift+click ranges, whole row/column via header click,
   select-all via the corner or `Ctrl+A`. `Delete` clears contents only (formats survive).
 - **Fill handle** — drag the selection's corner square: literals repeat, numbers/dates
@@ -51,7 +60,8 @@ is covered by unit tests and the UI is a thin shell on top.
 | Arrows / `Home` / `End` / `PgUp` / `PgDn` | navigate (`Ctrl` jumps to edges) |
 | `Ctrl+A` | select all |
 | `Ctrl+C` / `Ctrl+X` / `Ctrl+V` | copy / cut / paste |
-| `Ctrl+Z` / `Ctrl+Y` | undo / redo |
+| `Ctrl+Z` / `Ctrl+Shift+Z` / `Ctrl+Y` | undo / redo |
+| `F4` (in edit) | cycle `$` anchors on the ref under the caret |
 | `Delete` | clear cell contents (keeps formatting) |
 | typing | overwrite selected cell |
 

@@ -1,6 +1,10 @@
 use std::fmt;
 use std::str::FromStr;
 
+/// Default column width in screen pixels — used by the grid and by
+/// xlsx IO to decide which widths are worth writing to `<col>`.
+pub const COL_W_PX: f32 = 90.0;
+
 /// A1-style cell reference. col/row are 0-based.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct CellRef {
@@ -66,6 +70,10 @@ impl FromStr for CellRef {
 pub enum NumFmt {
     /// fixed decimals: `0.00` → 123.5 shows "123.50"
     Fixed(u8),
+    /// thousands separators + decimals: `#,##0.00` → "1,234.50"
+    Grouped(u8),
+    /// currency symbol + grouped: `"$"#,##0.00` → "$1,234.50"
+    Currency(u8, char),
     /// percent: `0.0%` → 0.1234 shows "12.3%"
     Percent(u8),
     /// yyyy-mm-dd
@@ -88,6 +96,17 @@ impl NumFmt {
                     format!("0.{}", "0".repeat(d as usize))
                 }
             }
+            NumFmt::Grouped(d) => format!("#,##0.{}", "0".repeat(d as usize))
+                .trim_end_matches('.')
+                .to_string(),
+            NumFmt::Currency(d, sym) => {
+                let frac = if d == 0 {
+                    String::new()
+                } else {
+                    format!(".{}", "0".repeat(d as usize))
+                };
+                format!("\"{sym}\"#,##0{frac}")
+            }
             NumFmt::Percent(d) => {
                 if d == 0 {
                     "0%".into()
@@ -99,13 +118,20 @@ impl NumFmt {
         }
     }
 
-    /// The presets offered in the toolbar.
-    pub const PRESETS: &[NumFmt] = &[
-        NumFmt::Fixed(0),
-        NumFmt::Fixed(2),
-        NumFmt::Percent(0),
-        NumFmt::Percent(1),
-        NumFmt::Date,
+    /// The presets offered in the toolbar, grouped for the dropdown —
+    /// the combo draws a separator between each slice.
+    pub const PRESET_GROUPS: &[&[NumFmt]] = &[
+        &[NumFmt::Fixed(0), NumFmt::Fixed(2)],
+        &[NumFmt::Grouped(0), NumFmt::Grouped(2)],
+        &[
+            NumFmt::Currency(0, '$'),
+            NumFmt::Currency(2, '$'),
+            NumFmt::Currency(2, '€'),
+            NumFmt::Currency(2, '£'),
+            NumFmt::Currency(2, '₴'),
+        ],
+        &[NumFmt::Percent(0), NumFmt::Percent(1)],
+        &[NumFmt::Date],
     ];
 }
 
@@ -121,6 +147,8 @@ pub struct Style {
     pub italic: bool,
     /// index into `FONTS`; None = default monospace
     pub font: Option<u8>,
+    /// font size in points; None = 11pt (Excel default)
+    pub font_size: Option<f32>,
     /// text color; None = theme default
     pub text_color: Option<[u8; 3]>,
     /// cell background fill; None = transparent
@@ -193,6 +221,50 @@ pub const FONTS: &[(&str, &str, &str, &str, &str)] = &[
     ),
 ];
 
+/// Runtime font-family table — `Style::font` indexes this. Seeded with
+/// `FONTS` (curated indices stay stable), then grown by the background
+/// system-font scan and by fonts named in loaded workbooks. Cap is
+/// `u8::MAX` because `Style::font` is a `u8`.
+static FONT_FAMILIES: std::sync::OnceLock<std::sync::RwLock<Vec<String>>> =
+    std::sync::OnceLock::new();
+
+fn families() -> &'static std::sync::RwLock<Vec<String>> {
+    FONT_FAMILIES
+        .get_or_init(|| std::sync::RwLock::new(FONTS.iter().map(|f| f.0.to_string()).collect()))
+}
+
+/// Family name for a `Style::font` index. Registered by name, so a
+/// workbook font that isn't installed still keeps its slot and
+/// round-trips back to xlsx.
+pub fn font_name(i: u8) -> Option<String> {
+    families().read().unwrap().get(i as usize).cloned()
+}
+
+/// Index of a registered family, or None when it isn't in the table.
+pub fn font_index(name: &str) -> Option<u8> {
+    let r = families().read().unwrap();
+    u8::try_from(r.iter().position(|n| n == name)?).ok()
+}
+
+/// Find-or-append a family name; returns its `Style::font` index.
+/// None only when the 255-entry table is full.
+pub fn register_font_family(name: &str) -> Option<u8> {
+    let mut w = families().write().unwrap();
+    if let Some(i) = w.iter().position(|n| n == name) {
+        return u8::try_from(i).ok();
+    }
+    if w.len() > u8::MAX as usize {
+        return None;
+    }
+    w.push(name.to_string());
+    u8::try_from(w.len() - 1).ok()
+}
+
+/// All registered family names in index order — for the picker.
+pub fn font_list() -> Vec<String> {
+    families().read().unwrap().clone()
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum HAlign {
     Left,
@@ -206,6 +278,7 @@ impl Default for Style {
             bold: false,
             italic: false,
             font: None,
+            font_size: None,
             text_color: None,
             fill_color: None,
             align: None,
@@ -238,6 +311,10 @@ impl Value {
         let nf = style.and_then(|s| s.num_fmt);
         match (self, nf) {
             (Value::Number(n), Some(NumFmt::Fixed(d))) => format!("{:.*}", d as usize, n),
+            (Value::Number(n), Some(NumFmt::Grouped(d))) => fmt_grouped(*n, d as usize),
+            (Value::Number(n), Some(NumFmt::Currency(d, sym))) => {
+                format!("{}{}", sym, fmt_grouped(*n, d as usize))
+            }
             (Value::Number(n), Some(NumFmt::Percent(d))) => {
                 format!("{:.*}%", d as usize, n * 100.0)
             }
@@ -293,7 +370,28 @@ impl Value {
     }
 }
 
-pub(crate) fn fmt_num(n: f64) -> String {
+/// Integer part grouped with `,` separators, sign preserved:
+/// `1234.5, 2` → "1,234.50". Excel-style display commas, not locale.
+pub(crate) fn fmt_grouped(n: f64, decimals: usize) -> String {
+    let neg = n.is_sign_negative() && n != 0.0;
+    let s = format!("{:.*}", decimals, n.abs());
+    let (int, frac) = s.split_once('.').unwrap_or((&s, ""));
+    let mut g = String::new();
+    for (i, c) in int.chars().enumerate() {
+        if i > 0 && (int.len() - i) % 3 == 0 {
+            g.push(',');
+        }
+        g.push(c);
+    }
+    if !frac.is_empty() {
+        g.push('.');
+        g.push_str(frac);
+    }
+    if neg { format!("-{g}") } else { g }
+}
+
+/// Number → Excel-ish display (integers whole, huge/tiny in E notation).
+pub fn fmt_num(n: f64) -> String {
     if n == n.trunc() && n.abs() < 1e15 {
         format!("{}", n as i64)
     } else if n.is_finite() && n != 0.0 && (n.abs() >= 1e15 || n.abs() < 1e-6) {
@@ -304,7 +402,16 @@ pub(crate) fn fmt_num(n: f64) -> String {
         let exp: i64 = exp.parse().unwrap();
         format!("{mantissa}E{exp:+}")
     } else {
-        format!("{n}")
+        // f64 accumulation leaves noise like 93.69999999999999; Excel
+        // only displays 15 significant digits, so round to that and
+        // drop the trailing zeros
+        let sig_decimals = (14 - n.abs().log10().floor() as i32).clamp(0, 25) as usize;
+        let s = format!("{:.*}", sig_decimals, n);
+        if s.contains('.') {
+            s.trim_end_matches('0').trim_end_matches('.').to_string()
+        } else {
+            s
+        }
     }
 }
 
@@ -312,7 +419,8 @@ fn is_leap(y: i64) -> bool {
     (y % 4 == 0 && y % 100 != 0) || y % 400 == 0
 }
 
-fn days_in_month(y: i64, m: i64) -> i64 {
+/// Days in a calendar month (leap-aware); m is 1-12.
+pub fn days_in_month(y: i64, m: i64) -> i64 {
     const DIM: [i64; 12] = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
     if m == 2 && is_leap(y) {
         29

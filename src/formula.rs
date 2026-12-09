@@ -10,6 +10,39 @@ pub enum CmpOp {
     Ge,
 }
 
+/// A cell ref with per-axis anchoring. `$` locks that axis during
+/// copy/fill (`Expr::shifted`); structural insert/delete still moves it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Ref {
+    pub cell: CellRef,
+    pub abs_col: bool,
+    pub abs_row: bool,
+}
+
+impl Ref {
+    /// Plain relative ref (no `$`).
+    pub fn rel(cell: CellRef) -> Ref {
+        Ref {
+            cell,
+            abs_col: false,
+            abs_row: false,
+        }
+    }
+}
+
+impl std::fmt::Display for Ref {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.abs_col {
+            write!(f, "$")?;
+        }
+        write!(f, "{}", CellRef::col_name(self.cell.col))?;
+        if self.abs_row {
+            write!(f, "$")?;
+        }
+        write!(f, "{}", self.cell.row + 1)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Expr {
     Num(f64),
@@ -17,8 +50,13 @@ pub enum Expr {
     Bool(bool),
     /// days since epoch
     DateLit(i64),
-    Cell(CellRef),
-    Range(CellRef, CellRef),
+    Cell(Ref),
+    /// `Sheet2!A1` — the name is stored as typed; lookups compare
+    /// case-insensitively (Excel)
+    SheetCell(String, Ref),
+    Range(Ref, Ref),
+    /// `Sheet2!A1:B2` — both endpoints on the named sheet
+    SheetRange(String, Ref, Ref),
     Neg(Box<Expr>),
     Add(Box<Expr>, Box<Expr>),
     Sub(Box<Expr>, Box<Expr>),
@@ -27,6 +65,9 @@ pub enum Expr {
     Cmp(CmpOp, Box<Expr>, Box<Expr>),
     /// name uppercased
     Func(String, Vec<Expr>),
+    /// a missing operand/argument — `B4=`, `IF(;;x)`: evaluates to
+    /// Empty (0 in numeric context, "" in text, equal to Empty)
+    Empty,
     /// a ref whose cell was deleted — parses `#REF!`, prints `#REF!`,
     /// evaluates to the #REF! error
     ErrRef,
@@ -42,10 +83,10 @@ impl Expr {
 
     fn collect_refs(&self, out: &mut Vec<CellRef>) {
         match self {
-            Expr::Cell(r) => out.push(*r),
-            Expr::Range(a, b) => {
-                for row in a.row.min(b.row)..=a.row.max(b.row) {
-                    for col in a.col.min(b.col)..=a.col.max(b.col) {
+            Expr::Cell(r) => out.push(r.cell),
+            Expr::Range(a, b) | Expr::SheetRange(_, a, b) => {
+                for row in a.cell.row.min(b.cell.row)..=a.cell.row.max(b.cell.row) {
+                    for col in a.cell.col.min(b.cell.col)..=a.cell.col.max(b.cell.col) {
                         out.push(CellRef { col, row });
                     }
                 }
@@ -65,29 +106,31 @@ impl Expr {
     }
 
     /// Shift all cell refs by (dcol, drow) — for fill/copy/paste.
-    /// Refs that would go negative become `Err` markers handled by callers
-    /// (kept as RefError flag on the whole expression is overkill — the
+    /// `$`-anchored axes stay put; relative axes shift. Refs that would
+    /// go negative become `Err` markers handled by callers (kept as
+    /// RefError flag on the whole expression is overkill — the
     /// serializer emits #REF! for them).
     pub fn shifted(&self, dcol: i64, drow: i64) -> Expr {
-        let shift_ref = |r: &CellRef| -> Expr {
-            let c = r.col as i64 + dcol;
-            let w = r.row as i64 + drow;
-            if c < 0 || w < 0 {
-                // unrepresentable — produce a parse-invalid marker; the
-                // caller turns the whole formula into an #REF! literal
-                Expr::Num(f64::NAN)
-            } else {
-                Expr::Cell(CellRef {
-                    col: c as u32,
-                    row: w as u32,
-                })
-            }
-        };
         match self {
-            Expr::Cell(r) => shift_ref(r),
+            Expr::Cell(r) => match shift_ref(*r, dcol, drow) {
+                Some(r2) => Expr::Cell(r2),
+                None => Expr::Num(f64::NAN),
+            },
+            Expr::SheetCell(s, r) => match shift_ref(*r, dcol, drow) {
+                Some(r2) => Expr::SheetCell(s.clone(), r2),
+                None => Expr::Num(f64::NAN),
+            },
+            Expr::SheetRange(s, a, b) => {
+                let sa = shift_ref(*a, dcol, drow);
+                let sb = shift_ref(*b, dcol, drow);
+                match (sa, sb) {
+                    (Some(a2), Some(b2)) => Expr::SheetRange(s.clone(), a2, b2),
+                    _ => Expr::Num(f64::NAN),
+                }
+            }
             Expr::Range(a, b) => {
-                let sa = shift_cellref(*a, dcol, drow);
-                let sb = shift_cellref(*b, dcol, drow);
+                let sa = shift_ref(*a, dcol, drow);
+                let sb = shift_ref(*b, dcol, drow);
                 match (sa, sb) {
                     (Some(a2), Some(b2)) => Expr::Range(a2, b2),
                     _ => Expr::Num(f64::NAN),
@@ -118,6 +161,50 @@ impl Expr {
             Expr::Func(n, args) => Expr::Func(
                 n.clone(),
                 args.iter().map(|a| a.shifted(dcol, drow)).collect(),
+            ),
+            _ => self.clone(),
+        }
+    }
+
+    /// Re-point refs that name sheet `from` at `to`; `to` None means the
+    /// sheet was deleted, so the ref dies as `#REF!` (Excel semantics).
+    /// Sheet names compare case-insensitively.
+    pub fn retarget_sheet(&self, from: &str, to: Option<&str>) -> Expr {
+        let hit = |s: &String| s.eq_ignore_ascii_case(from);
+        match self {
+            Expr::SheetCell(s, r) if hit(s) => match to {
+                Some(n) => Expr::SheetCell((*n).to_string(), *r),
+                None => Expr::ErrRef,
+            },
+            Expr::SheetRange(s, a, b) if hit(s) => match to {
+                Some(n) => Expr::SheetRange((*n).to_string(), *a, *b),
+                None => Expr::ErrRef,
+            },
+            Expr::Neg(e) => Expr::Neg(Box::new(e.retarget_sheet(from, to))),
+            Expr::Add(a, b) => Expr::Add(
+                Box::new(a.retarget_sheet(from, to)),
+                Box::new(b.retarget_sheet(from, to)),
+            ),
+            Expr::Sub(a, b) => Expr::Sub(
+                Box::new(a.retarget_sheet(from, to)),
+                Box::new(b.retarget_sheet(from, to)),
+            ),
+            Expr::Mul(a, b) => Expr::Mul(
+                Box::new(a.retarget_sheet(from, to)),
+                Box::new(b.retarget_sheet(from, to)),
+            ),
+            Expr::Div(a, b) => Expr::Div(
+                Box::new(a.retarget_sheet(from, to)),
+                Box::new(b.retarget_sheet(from, to)),
+            ),
+            Expr::Cmp(op, a, b) => Expr::Cmp(
+                *op,
+                Box::new(a.retarget_sheet(from, to)),
+                Box::new(b.retarget_sheet(from, to)),
+            ),
+            Expr::Func(n, args) => Expr::Func(
+                n.clone(),
+                args.iter().map(|a| a.retarget_sheet(from, to)).collect(),
             ),
             _ => self.clone(),
         }
@@ -155,6 +242,10 @@ impl Expr {
                 format!("{y:04}-{m:02}-{dd:02}")
             }
             Expr::Cell(r) => r.to_string(),
+            Expr::SheetCell(s, r) => format!("{}!{r}", sheet_name_src(s)),
+            Expr::SheetRange(s, a, b) => {
+                format!("{}!{a}:{b}", sheet_name_src(s))
+            }
             Expr::Range(a, b) => format!("{a}:{b}"),
             Expr::Neg(e) => format!("-{}", e.to_source()),
             Expr::Add(a, b) => format!("({}+{})", a.to_source(), b.to_source()),
@@ -182,17 +273,32 @@ impl Expr {
                     .collect::<Vec<_>>()
                     .join(";")
             ),
+            Expr::Empty => String::new(),
             Expr::ErrRef => "#REF!".into(),
         }
     }
 }
 
-fn shift_cellref(r: CellRef, dcol: i64, drow: i64) -> Option<CellRef> {
-    let c = r.col as i64 + dcol;
-    let w = r.row as i64 + drow;
-    (c >= 0 && w >= 0).then_some(CellRef {
-        col: c as u32,
-        row: w as u32,
+/// Shift one ref, honouring `$` locks. Anchored axes never move; only
+/// relative axes get the offset. Returns None when a relative axis
+/// would underflow.
+fn shift_ref(r: Ref, dcol: i64, drow: i64) -> Option<Ref> {
+    let c = if r.abs_col {
+        r.cell.col as i64
+    } else {
+        r.cell.col as i64 + dcol
+    };
+    let w = if r.abs_row {
+        r.cell.row as i64
+    } else {
+        r.cell.row as i64 + drow
+    };
+    (c >= 0 && w >= 0).then_some(Ref {
+        cell: CellRef {
+            col: c as u32,
+            row: w as u32,
+        },
+        ..r
     })
 }
 
@@ -243,19 +349,19 @@ impl Expr {
     /// when it lay entirely on the deleted line.
     pub fn adjusted(&self, op: GridOp) -> Expr {
         match self {
-            Expr::Cell(r) => match adjust_ref(*r, op, false) {
-                Some(r2) => Expr::Cell(r2),
+            Expr::Cell(r) => match adjust_ref(r.cell, op, false) {
+                Some(r2) => Expr::Cell(Ref { cell: r2, ..*r }),
                 None => Expr::ErrRef,
             },
             Expr::Range(a, b) => {
                 // entirely on the deleted line → dead range
-                let gone = |r: CellRef| adjust_ref(r, op, false).is_none();
+                let gone = |r: Ref| adjust_ref(r.cell, op, false).is_none();
                 if gone(*a) && gone(*b) {
                     Expr::ErrRef
                 } else {
-                    let a2 = adjust_ref(*a, op, true).expect("clamped endpoint");
-                    let b2 = adjust_ref(*b, op, true).expect("clamped endpoint");
-                    Expr::Range(a2, b2)
+                    let a2 = adjust_ref(a.cell, op, true).expect("clamped endpoint");
+                    let b2 = adjust_ref(b.cell, op, true).expect("clamped endpoint");
+                    Expr::Range(Ref { cell: a2, ..*a }, Ref { cell: b2, ..*b })
                 }
             }
             Expr::Neg(e) => Expr::Neg(Box::new(e.adjusted(op))),
@@ -279,7 +385,7 @@ enum Tok {
     Num(f64),
     Str(String),
     Ident(String),
-    CellRef(CellRef),
+    CellRef(Ref),
     DateLit(i64),
     Op(char),
     Cmp(CmpOp),
@@ -287,8 +393,28 @@ enum Tok {
     RParen,
     Semi,
     Colon,
+    /// `Name!` / `'My Sheet'!` — the `!` is consumed, name keeps its case
+    Sheet(String),
     /// `#REF!` produced by deleting a referenced row/col
     ErrRef,
+}
+
+/// Sheet name in formula source: quoted `'…'` when it isn't a plain
+/// identifier (spaces, leading digit, or reserved chars).
+fn sheet_name_src(name: &str) -> String {
+    let plain = !name.is_empty()
+        && name
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.');
+    if plain {
+        name.to_string()
+    } else {
+        format!("'{name}'")
+    }
 }
 
 fn lex(src: &str) -> Result<Vec<Tok>, String> {
@@ -323,7 +449,7 @@ fn lex(src: &str) -> Result<Vec<Tok>, String> {
                     return Err(format!("unexpected char '{c}'"));
                 }
             }
-            '+' | '-' | '*' | '/' => {
+            '+' | '-' | '*' | '/' | '%' => {
                 out.push(Tok::Op(c));
                 i += 1;
             }
@@ -365,6 +491,20 @@ fn lex(src: &str) -> Result<Vec<Tok>, String> {
                 i += 1;
                 out.push(Tok::Str(s));
             }
+            // `'My Sheet'!A1` — a quoted sheet name must end in `!`
+            '\'' => {
+                i += 1;
+                let mut s = String::new();
+                while i < b.len() && b[i] != '\'' {
+                    s.push(b[i]);
+                    i += 1;
+                }
+                if i >= b.len() || b.get(i + 1) != Some(&'!') {
+                    return Err("quoted sheet name needs '!'".into());
+                }
+                i += 2;
+                out.push(Tok::Sheet(s));
+            }
             c if c.is_ascii_digit() || c == '.' => {
                 let start = i;
                 while i < b.len() && (b[i].is_ascii_digit() || b[i] == '.') {
@@ -380,6 +520,13 @@ fn lex(src: &str) -> Result<Vec<Tok>, String> {
                     }
                 }
                 let text: String = b[start..i].iter().collect();
+                // `2023!B367` — a digit-leading name followed by `!`
+                // is a sheet ref (numbers never precede `!`)
+                if i < b.len() && b[i] == '!' {
+                    i += 1;
+                    out.push(Tok::Sheet(text));
+                    continue;
+                }
                 // date literal?  YYYY-MM-DD
                 if text.len() == 4
                     && i + 6 <= b.len()
@@ -408,15 +555,44 @@ fn lex(src: &str) -> Result<Vec<Tok>, String> {
                     out.push(Tok::Num(n));
                 }
             }
-            c if c.is_ascii_alphabetic() || c == '_' => {
+            c if c == '$' || c.is_ascii_alphabetic() || c == '_' => {
+                // cell ref anchors: optional `$` before letters locks the
+                // column, optional `$` before digits locks the row
+                let abs_col = c == '$';
+                if abs_col {
+                    i += 1;
+                }
                 let start = i;
                 while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == '_') {
                     i += 1;
                 }
-                let word: String = b[start..i].iter().collect();
-                // cell ref? letters followed by digits, nothing else
-                if let Ok(cr) = word.parse::<CellRef>() {
-                    out.push(Tok::CellRef(cr));
+                let mut word: String = b[start..i].iter().collect();
+                let mut abs_row = false;
+                // `F$1` — '$' isn't alphanumeric so the scan stopped; absorb
+                // the anchor plus the digits after it
+                if i < b.len() && b[i] == '$' && b.get(i + 1).is_some_and(|c| c.is_ascii_digit()) {
+                    abs_row = true;
+                    i += 1;
+                    let dstart = i;
+                    while i < b.len() && b[i].is_ascii_digit() {
+                        i += 1;
+                    }
+                    word.extend(b[dstart..i].iter());
+                }
+                // cell ref? letters followed by digits, nothing else —
+                // but a word followed by `!` is a sheet name instead
+                // (`Sheet2!A1`; `Sheet2` alone would lex as cell SHEET2)
+                if !abs_col && !abs_row && i < b.len() && b[i] == '!' {
+                    i += 1;
+                    out.push(Tok::Sheet(word));
+                } else if let Ok(cr) = word.parse::<CellRef>() {
+                    out.push(Tok::CellRef(Ref {
+                        cell: cr,
+                        abs_col,
+                        abs_row,
+                    }));
+                } else if abs_col || abs_row {
+                    return Err(format!("bad anchored ref: ${word}"));
                 } else {
                     out.push(Tok::Ident(word));
                 }
@@ -463,7 +639,12 @@ impl Parser {
         if let Some(Tok::Cmp(op)) = self.peek() {
             let op = *op;
             self.pos += 1;
-            let right = self.parse_add()?;
+            // `B4=` — a missing right operand compares against Empty,
+            // like Excel's trailing `=`
+            let right = match self.peek() {
+                Some(Tok::Semi) | Some(Tok::RParen) | None => Expr::Empty,
+                _ => self.parse_add()?,
+            };
             return Ok(Expr::Cmp(op, Box::new(left), Box::new(right)));
         }
         Ok(left)
@@ -512,7 +693,13 @@ impl Parser {
             self.pos += 1;
             return self.parse_unary();
         }
-        self.parse_primary()
+        let mut e = self.parse_primary()?;
+        // postfix `%` divides by 100 — `3%` like Excel
+        while self.peek() == Some(&Tok::Op('%')) {
+            self.pos += 1;
+            e = Expr::Div(Box::new(e), Box::new(Expr::Num(100.0)));
+        }
+        Ok(e)
     }
 
     fn parse_primary(&mut self) -> Result<Expr, String> {
@@ -533,6 +720,31 @@ impl Parser {
                     Ok(Expr::Cell(cr))
                 }
             }
+            // `Sheet2!A1` / `Sheet2!A1:B2` — the `!` was consumed by the
+            // lexer, so the sheet name arrives as a single token
+            Tok::Sheet(name) => match self.next() {
+                Some(Tok::CellRef(cr)) => {
+                    if self.peek() == Some(&Tok::Colon) {
+                        self.pos += 1;
+                        match self.next() {
+                            Some(Tok::CellRef(b)) => Ok(Expr::SheetRange(name, cr, b)),
+                            // `2022!B367:2022!B372` — Excel lets the
+                            // qualifier repeat on the right endpoint;
+                            // it has to name the same sheet
+                            Some(Tok::Sheet(n2)) if n2.eq_ignore_ascii_case(&name) => {
+                                match self.next() {
+                                    Some(Tok::CellRef(b)) => Ok(Expr::SheetRange(name, cr, b)),
+                                    _ => Err("expected cell ref after ':'".into()),
+                                }
+                            }
+                            _ => Err("expected cell ref after ':'".into()),
+                        }
+                    } else {
+                        Ok(Expr::SheetCell(name, cr))
+                    }
+                }
+                _ => Err("expected cell ref after '!'".into()),
+            },
             Tok::Ident(name) => {
                 let up = name.to_uppercase();
                 if up == "TRUE" {
@@ -546,7 +758,12 @@ impl Parser {
                     let mut args = Vec::new();
                     if self.peek() != Some(&Tok::RParen) {
                         loop {
-                            args.push(self.parse_cmp()?);
+                            // `;;` skips an argument slot — Excel
+                            // reads it as an Empty argument
+                            match self.peek() {
+                                Some(Tok::Semi) | Some(Tok::RParen) => args.push(Expr::Empty),
+                                _ => args.push(self.parse_cmp()?),
+                            }
                             match self.next() {
                                 Some(Tok::Semi) => continue,
                                 Some(Tok::RParen) => break,

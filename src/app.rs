@@ -1,12 +1,13 @@
 use eframe::egui;
 use rustsheet::csv_io;
 use rustsheet::engine::Sheet;
+use rustsheet::formula::parse_formula;
 use rustsheet::model::{CellRef, Style, Value};
 use rustsheet::undo::UndoStack;
 use std::path::PathBuf;
 
 const ROW_H: f32 = 24.0;
-const COL_W: f32 = 90.0;
+const COL_W: f32 = rustsheet::model::COL_W_PX;
 const HEADER_H: f32 = 24.0;
 const HEADER_W: f32 = 60.0;
 const VISIBLE_COLS: u32 = 702;
@@ -300,20 +301,29 @@ pub struct SheetApp {
     edit_buf: String,
     /// formula-bar buffer mirrors selected raw
     bar_buf: String,
+    /// formula-bar TextEdit has focus — drives ref-box highlighting
+    bar_focus: bool,
     file_path: Option<PathBuf>,
     status: String,
     /// per-column pixel widths, draggable via header separators
     col_widths: Vec<f32>,
     /// manual scroll offset in content pixels
     scroll: egui::Vec2,
-    /// column being resized (index), set when drag starts on a header grip
-    resize_col: Option<usize>,
+    /// column being resized: (index, width at drag start) — the start
+    /// width becomes the undo record's `old` when the drag releases
+    resize_col: Option<(usize, f32)>,
     /// right-click popup over a header: (screen pos, row/col index, is_row)
     grid_menu: Option<(egui::Pos2, u32, bool)>,
+    /// header drag-select: 0 none, 1 column headers, 2 row headers
+    hdr_drag: u8,
     /// scrollbar being dragged: 0=none, 1=vertical, 2=horizontal
     sb_drag: u8,
     /// pointer offset inside the thumb when the drag started
     sb_grab: f32,
+    /// free-text input for the font face/size/num-fmt combos
+    font_buf: String,
+    size_buf: String,
+    fmt_buf: String,
     /// last laid-out grid rect (screen space), for scroll-to-selection
     area: egui::Rect,
     /// selection as of the previous frame; keep-visible only applies on change
@@ -322,6 +332,18 @@ pub struct SheetApp {
     busy: bool,
     /// receives the sheet back when the worker finishes
     job_rx: Option<std::sync::mpsc::Receiver<JobDone>>,
+    /// workbook tabs — every sheet including the active one; the
+    /// active slot holds the name only, its data lives on self.sheet/
+    /// self.undo/self.col_widths and swaps in on switch_tab
+    tabs: Vec<SheetTab>,
+    /// index into `tabs` of the visible sheet
+    active_tab: usize,
+    /// title text as last pushed to the viewport — avoids resending
+    /// the same command every frame
+    last_title: String,
+    /// tab being renamed inline (index into `tabs`) + its edit buffer
+    rename_idx: Option<usize>,
+    rename_buf: String,
     /// unsaved changes since last save/load
     dirty: bool,
     /// an action waiting for the user's save/discard/cancel answer
@@ -342,6 +364,11 @@ pub struct SheetApp {
     /// registered font faces (e.g. "Arial", "Arial Italic") loaded at
     /// startup from the OS font directory
     font_faces: std::collections::HashSet<String>,
+    /// the app's default cell face ("Calibri" or "Segoe UI") when one
+    /// loaded — None falls back to egui's bundled proportional font
+    default_face: Option<String>,
+    /// pending result of the background system-font scan
+    font_rx: Option<std::sync::mpsc::Receiver<FontScan>>,
 }
 
 /// What the last copy/cut put on the clipboard, so a paste back into
@@ -360,6 +387,7 @@ struct Clip {
 /// What to do after the user answers the unsaved-changes dialog.
 enum Confirm {
     Exit,
+    New,
     Open(PathBuf),
 }
 
@@ -376,6 +404,11 @@ struct JobDone {
     /// (column, widest display text) found by an autofit job;
     /// the UI measures its exact rendered width
     col_w: Option<(usize, String)>,
+    /// column widths imported by the open job (xlsx `<col>` elements)
+    widths: Option<Vec<f32>>,
+    /// whole workbook (name, sheet, widths) from a load job — takes
+    /// precedence over the single-sheet fields
+    book: Option<Vec<(String, Sheet, Vec<f32>)>>,
 }
 
 impl Default for SheetApp {
@@ -390,18 +423,28 @@ impl Default for SheetApp {
             editing: false,
             edit_buf: String::new(),
             bar_buf: String::new(),
+            bar_focus: false,
             file_path: None,
             status: "Ready".into(),
             col_widths: vec![COL_W; VISIBLE_COLS as usize],
             scroll: egui::Vec2::ZERO,
             resize_col: None,
             grid_menu: None,
+            hdr_drag: 0,
             sb_drag: 0,
             sb_grab: 0.0,
+            font_buf: String::new(),
+            size_buf: String::new(),
+            fmt_buf: String::new(),
             area: egui::Rect::ZERO,
             last_sel: CellRef { col: 0, row: 0 },
             busy: false,
             job_rx: None,
+            tabs: vec![SheetTab::new("Sheet1")],
+            active_tab: 0,
+            last_title: String::new(),
+            rename_idx: None,
+            rename_buf: String::new(),
             dirty: false,
             confirm: None,
             show_help: false,
@@ -412,6 +455,8 @@ impl Default for SheetApp {
             recent_text: std::collections::VecDeque::new(),
             recent_fill: std::collections::VecDeque::new(),
             font_faces: std::collections::HashSet::new(),
+            default_face: None,
+            font_rx: None,
         }
     }
 }
@@ -421,7 +466,7 @@ impl Default for SheetApp {
 /// separate families ("Arial Italic") since egui has no style axis.
 /// Faces that can't be read are skipped; egui's default fonts stay as
 /// the fallback tail of every registered family.
-fn load_system_fonts(ctx: &egui::Context) -> std::collections::HashSet<String> {
+fn load_system_fonts(ctx: &egui::Context) -> (std::collections::HashSet<String>, Option<String>) {
     let mut registered = std::collections::HashSet::new();
     let mut defs = egui::FontDefinitions::default();
     let dirs = [
@@ -467,8 +512,133 @@ fn load_system_fonts(ctx: &egui::Context) -> std::collections::HashSet<String> {
             }
         }
     }
+    // Make the first available spreadsheet face the app's default
+    // proportional font — egui's bundled fallback reads badly for
+    // spreadsheet data. Calibri is Excel's default, Segoe UI ships
+    // with every Windows; either beats the bundled font.
+    let mut default_face = None;
+    for face in ["Calibri", "Segoe UI"] {
+        if registered.contains(face) {
+            defs.families
+                .entry(egui::FontFamily::Proportional)
+                .or_default()
+                .insert(0, face.into());
+            default_face = Some(face.to_string());
+            break;
+        }
+    }
     ctx.set_fonts(defs);
-    registered
+    (registered, default_face)
+}
+
+/// Faces discovered by the background font scan.
+struct FontScan {
+    faces: std::collections::HashSet<String>,
+}
+
+/// First name-table entry for `id`, preferring a unicode record.
+fn font_name_of(face: &ttf_parser::Face, id: u16) -> Option<String> {
+    face.names()
+        .into_iter()
+        .find(|n| n.name_id == id && n.is_unicode())
+        .or_else(|| face.names().into_iter().find(|n| n.name_id == id))
+        .and_then(|n| n.to_string())
+}
+
+/// Scan the OS font directories on a worker thread: every .ttf/.otf
+/// face (all faces of .ttc collections) becomes an egui family named
+/// "{Family}" or "{Family} {Subfamily}" — same convention the curated
+/// loader uses, so "Calibri Bold" resolves for `cell_font`. Families
+/// are appended to the `model` font registry for `Style::font`. One
+/// `set_fonts` at the end keeps atlas rebuilds to a single repaint.
+fn spawn_font_scan(ctx: egui::Context) -> std::sync::mpsc::Receiver<FontScan> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let dirs = [
+            std::env::var("WINDIR")
+                .map(|w| format!("{w}\\Fonts"))
+                .unwrap_or_else(|_| "C:\\Windows\\Fonts".into()),
+            "/usr/share/fonts".into(),
+            "/System/Library/Fonts".into(),
+        ];
+        let mut defs = egui::FontDefinitions::default();
+        // append egui's bundled fonts as per-family fallbacks so sparse
+        // faces (dingbats, symbol fonts) still render missing glyphs
+        let fallback: Vec<String> = defs
+            .families
+            .get(&egui::FontFamily::Proportional)
+            .cloned()
+            .unwrap_or_default();
+        let mut faces = std::collections::HashSet::new();
+        for dir in dirs {
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let ext = path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| e.to_ascii_lowercase());
+                if !matches!(ext.as_deref(), Some("ttf" | "otf" | "ttc" | "otc")) {
+                    continue;
+                }
+                let Ok(bytes) = std::fs::read(&path) else {
+                    continue;
+                };
+                for index in 0..ttf_parser::fonts_in_collection(&bytes).unwrap_or(1) {
+                    let Ok(face) = ttf_parser::Face::parse(&bytes, index) else {
+                        continue;
+                    };
+                    let Some(family) =
+                        font_name_of(&face, ttf_parser::name_id::FAMILY).filter(|f| !f.is_empty())
+                    else {
+                        continue;
+                    };
+                    let sub =
+                        font_name_of(&face, ttf_parser::name_id::SUBFAMILY).unwrap_or_default();
+                    let face_name = match sub.as_str() {
+                        "" | "Regular" | "Normal" | "Plain" | "Book" => family.clone(),
+                        s => format!("{family} {s}"),
+                    };
+                    if !faces.insert(face_name.clone()) {
+                        continue;
+                    }
+                    let data = egui::FontData {
+                        index,
+                        ..egui::FontData::from_owned(bytes.clone())
+                    };
+                    defs.font_data
+                        .insert(face_name.clone(), std::sync::Arc::new(data));
+                    let mut list = vec![face_name.clone()];
+                    list.extend(fallback.iter().cloned());
+                    defs.families
+                        .insert(egui::FontFamily::Name(face_name.into()), list);
+                    rustsheet::model::register_font_family(&family);
+                }
+            }
+        }
+        // same default-face rule the sync loader applied
+        for face in ["Calibri", "Segoe UI"] {
+            if faces.contains(face) {
+                defs.families
+                    .entry(egui::FontFamily::Proportional)
+                    .or_default()
+                    .insert(0, face.into());
+                break;
+            }
+        }
+        if faces.contains("Consolas") {
+            defs.families
+                .entry(egui::FontFamily::Monospace)
+                .or_default()
+                .insert(0, "Consolas".into());
+        }
+        ctx.set_fonts(defs);
+        ctx.request_repaint();
+        let _ = tx.send(FontScan { faces });
+    });
+    rx
 }
 
 /// Raw text for a cell filled `dcol`/`drow` steps away from the source.
@@ -526,16 +696,243 @@ fn shift_raw(src_raw: &str, dcol: i64, drow: i64) -> String {
     }
 }
 
+/// F4 in a formula editor: cycle the ref under the cursor through
+/// A1 → $A$1 → A$1 → $A1 → A1 (Excel's order). Returns the new
+/// cursor char index when a ref was rewritten.
+fn cycle_ref_anchor(buf: &mut String, pos: usize) -> Option<usize> {
+    if !buf.starts_with('=') {
+        return None;
+    }
+    let b = buf.as_bytes();
+    let mut i = 1usize; // skip '='
+    while i < b.len() {
+        if b[i] == b'"' {
+            i += 1;
+            while i < b.len() && b[i] != b'"' {
+                i += 1;
+            }
+            i += 1;
+            continue;
+        }
+        let start = i;
+        let mut j = i;
+        let (mut acol, mut arow) = (false, false);
+        if j < b.len() && b[j] == b'$' {
+            acol = true;
+            j += 1;
+        }
+        let letters = j;
+        while j < b.len() && b[j].is_ascii_alphabetic() {
+            j += 1;
+        }
+        if j == letters {
+            i = start + 1;
+            continue;
+        }
+        if j < b.len() && b[j] == b'$' {
+            arow = true;
+            j += 1;
+        }
+        let digits = j;
+        while j < b.len() && b[j].is_ascii_digit() {
+            j += 1;
+        }
+        if j == digits {
+            // bare identifier (function name, etc.) — skip it
+            i = j.max(start + 1);
+            continue;
+        }
+        let (start, end) = (start, j);
+        if pos > start && pos <= end {
+            let (nac, nar) = match (acol, arow) {
+                (false, false) => (true, true),
+                (true, true) => (false, true),
+                (false, true) => (true, false),
+                (true, false) => (false, false),
+            };
+            let core: String = buf[start..end]
+                .chars()
+                .filter(|&c| c.is_ascii_alphanumeric())
+                .collect();
+            let new = format!(
+                "{}{}{}{}",
+                if nac { "$" } else { "" },
+                &core[..core.len()
+                    - core
+                        .chars()
+                        .rev()
+                        .take_while(|c| c.is_ascii_digit())
+                        .count()],
+                if nar { "$" } else { "" },
+                &core[core.len()
+                    - core
+                        .chars()
+                        .rev()
+                        .take_while(|c| c.is_ascii_digit())
+                        .count()..],
+            );
+            buf.replace_range(start..end, &new);
+            return Some(start + new.len());
+        }
+        i = end;
+    }
+    None
+}
+
+/// Apply F4 to a single-line TextEdit: rewrite the buffer and put the
+/// caret at the end of the cycled ref.
+fn f4_cycle(buf: &mut String, id: egui::Id, ctx: &egui::Context) {
+    let mut st = egui::text_edit::TextEditState::load(ctx, id).unwrap_or_default();
+    let pos = st
+        .cursor
+        .char_range()
+        .map(|r| r.primary.index)
+        .unwrap_or(usize::MAX);
+    if let Some(cur) = cycle_ref_anchor(buf, pos) {
+        let c = egui::text::CCursor::new(cur);
+        st.cursor.set_char_range(Some(egui::text::CCursorRange {
+            primary: c,
+            secondary: c,
+        }));
+        st.store(ctx, id);
+    }
+}
+
 /// Load `.xlsx` via xlsx_io, everything else via csv_io.
-fn load_any(path: &std::path::Path) -> Result<Sheet, String> {
+/// Returns (name, sheet, col-widths-px) tuples in workbook order;
+/// csv wraps a single unnamed sheet.
+fn load_any(path: &std::path::Path) -> Result<Vec<(String, Sheet, Vec<f32>)>, String> {
     if path
         .extension()
         .is_some_and(|e| e.eq_ignore_ascii_case("xlsx"))
     {
         rustsheet::xlsx_io::load_file(path)
     } else {
-        csv_io::load_file(path)
+        csv_io::load_file(path).map(|s| vec![("Sheet1".into(), s, Vec::new())])
     }
+}
+
+/// One workbook tab. The ACTIVE tab's live state sits directly on
+/// `self.sheet`/`self.undo`/`self.col_widths`; parked tabs keep theirs
+/// here and swap in on `switch_tab`.
+struct SheetTab {
+    name: String,
+    sheet: Sheet,
+    undo: UndoStack,
+    col_widths: Vec<f32>,
+    sel: CellRef,
+    scroll: egui::Vec2,
+}
+
+impl SheetTab {
+    fn new(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            sheet: Sheet::new(),
+            undo: UndoStack::new(),
+            col_widths: vec![COL_W; VISIBLE_COLS as usize],
+            sel: CellRef { col: 0, row: 0 },
+            scroll: egui::Vec2::ZERO,
+        }
+    }
+}
+
+impl Default for SheetTab {
+    fn default() -> Self {
+        Self::new("")
+    }
+}
+
+/// Rewrite `from!…` refs inside every formula of `sheet` — `to` Some
+/// is a rename, None means the sheet was deleted (→ `#REF!`).
+fn retarget_formulas(sheet: &mut Sheet, from: &str, to: Option<&str>) {
+    let mut changes = Vec::new();
+    for (r, c) in sheet.iter_cells() {
+        if let Some(src) = c.raw.strip_prefix('=') {
+            if let Ok(e) = parse_formula(src) {
+                let e2 = e.retarget_sheet(from, to);
+                if e2 != e {
+                    changes.push((*r, format!("={}", e2.to_source())));
+                }
+            }
+        }
+    }
+    for (r, raw) in changes {
+        // set_raw keeps the cell's style; retargeted cells are few
+        sheet.set_raw(&r, &raw);
+    }
+}
+
+/// Collect `(sheet, lo, hi)` cell/range spans referenced by an AST —
+/// `sheet` is `None` for unqualified (same-sheet) refs. Drives the
+/// Excel-style colored boxes while a formula is being edited.
+fn ref_spans(e: &rustsheet::formula::Expr, out: &mut Vec<(Option<String>, CellRef, CellRef)>) {
+    use rustsheet::formula::Expr as E;
+    let norm = |a: &rustsheet::formula::Ref, b: &rustsheet::formula::Ref| {
+        (
+            CellRef {
+                col: a.cell.col.min(b.cell.col),
+                row: a.cell.row.min(b.cell.row),
+            },
+            CellRef {
+                col: a.cell.col.max(b.cell.col),
+                row: a.cell.row.max(b.cell.row),
+            },
+        )
+    };
+    match e {
+        E::Cell(r) => out.push((None, r.cell, r.cell)),
+        E::SheetCell(s, r) => out.push((Some(s.clone()), r.cell, r.cell)),
+        E::Range(a, b) => {
+            let (lo, hi) = norm(a, b);
+            out.push((None, lo, hi));
+        }
+        E::SheetRange(s, a, b) => {
+            let (lo, hi) = norm(a, b);
+            out.push((Some(s.clone()), lo, hi));
+        }
+        E::Neg(x) => ref_spans(x, out),
+        E::Add(a, b) | E::Sub(a, b) | E::Mul(a, b) | E::Div(a, b) | E::Cmp(_, a, b) => {
+            ref_spans(a, out);
+            ref_spans(b, out);
+        }
+        E::Func(_, args) => {
+            for a in args {
+                ref_spans(a, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Column widths from a file get padded to the full table size — the
+/// grid indexes `col_widths[c]` unconditionally.
+fn pad_widths(mut w: Vec<f32>) -> Vec<f32> {
+    w.resize(VISIBLE_COLS as usize, COL_W);
+    w
+}
+
+// `.0±` stepper — Excel's increase/decrease decimal buttons.
+fn decimal_button(ui: &mut egui::Ui, more: bool) -> egui::Response {
+    let resp = ui.add_sized([26.0, 26.0], egui::Button::new(""));
+    let c = resp.rect.center();
+    let p = ui.painter();
+    let col = ui.visuals().text_color();
+    p.text(
+        c + egui::vec2(-1.0, 1.0),
+        egui::Align2::CENTER_CENTER,
+        ".0",
+        egui::FontId::proportional(10.0),
+        col,
+    );
+    p.text(
+        c + egui::vec2(5.0, -5.0),
+        egui::Align2::CENTER_CENTER,
+        if more { "+" } else { "\u{2212}" },
+        egui::FontId::proportional(8.0),
+        col,
+    );
+    resp
 }
 
 /// Toolbar button that paints a 3-line paragraph glyph for an alignment.
@@ -556,7 +953,9 @@ fn align_button(
         if resp.hovered() {
             ui.visuals().widgets.hovered.bg_stroke
         } else {
-            ui.visuals().widgets.inactive.bg_stroke
+            // noninteractive bg_stroke is the panel-border color —
+            // inactive.bg_stroke is too faint to read as a button edge
+            ui.visuals().widgets.noninteractive.bg_stroke
         },
         egui::StrokeKind::Inside,
     );
@@ -724,7 +1123,11 @@ fn clear_format_button(ui: &mut egui::Ui) -> egui::Response {
     ui.painter().rect_stroke(
         rect,
         4.0,
-        ui.visuals().widgets.inactive.bg_stroke,
+        if resp.hovered() {
+            ui.visuals().widgets.hovered.bg_stroke
+        } else {
+            ui.visuals().widgets.noninteractive.bg_stroke
+        },
         egui::StrokeKind::Inside,
     );
     let col = ui.visuals().text_color();
@@ -735,6 +1138,27 @@ fn clear_format_button(ui: &mut egui::Ui) -> egui::Response {
     ui.painter()
         .line_segment([inner.left_bottom(), inner.right_top()], stroke);
     resp
+}
+
+/// pt → egui logical px at 96 dpi — Excel's rendering baseline; egui's
+/// pixels_per_point still applies on top for OS display scaling.
+const PT2PX: f32 = 96.0 / 72.0;
+/// workbook default — Excel's standard 11pt cell font
+const CELL_PT: f32 = 11.0;
+/// column/row headers draw in the workbook font at default size
+const HEADER_SZ: f32 = 11.0 * PT2PX;
+/// Excel's font-size dropdown entries (pt)
+const FONT_SIZES: &[f32] = &[
+    8.0, 9.0, 10.0, 11.0, 12.0, 14.0, 16.0, 18.0, 20.0, 22.0, 24.0, 26.0, 28.0, 36.0, 48.0, 72.0,
+];
+
+/// "11" for whole points, "10.5" for half points.
+fn pt_label(pt: f32) -> String {
+    if pt == pt.round() {
+        format!("{}", pt as i64)
+    } else {
+        format!("{pt}")
+    }
 }
 
 impl SheetApp {
@@ -773,6 +1197,8 @@ impl SheetApp {
                         file_path: None,
                         dirty: None,
                         col_w: None,
+                        widths: None,
+                        book: None,
                     }
                 });
             eprintln!("[job] worker finished, sending result");
@@ -795,6 +1221,35 @@ impl SheetApp {
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => return,
                 Ok(done) => {
+                    if let Some(book) = done.book {
+                        // whole-workbook load — rebuild the tab list;
+                        // the active slot's live fields move in below
+                        self.tabs = book
+                            .into_iter()
+                            .map(|(name, sheet, w)| SheetTab {
+                                name,
+                                sheet,
+                                undo: UndoStack::new(),
+                                col_widths: pad_widths(w),
+                                sel: CellRef { col: 0, row: 0 },
+                                scroll: egui::Vec2::ZERO,
+                            })
+                            .collect();
+                        if self.tabs.is_empty() {
+                            self.tabs.push(SheetTab::new("Sheet1"));
+                        }
+                        self.active_tab = 0;
+                        let mut t = SheetTab::default();
+                        std::mem::swap(&mut t, &mut self.tabs[0]);
+                        self.tabs[0].name = t.name.clone();
+                        self.sheet = t.sheet;
+                        self.undo = t.undo;
+                        self.col_widths = t.col_widths;
+                        self.select(t.sel.col, t.sel.row);
+                        self.scroll = t.scroll;
+                        self.last_sel = self.selected;
+                        self.sync_extern();
+                    }
                     if let Some(s) = done.sheet {
                         self.sheet = s;
                     }
@@ -812,15 +1267,25 @@ impl SheetApp {
                         // exact rendered width of the widest cell text,
                         // same font/size the painter uses
                         let w = ctx.fonts(|f| {
-                            f.layout_no_wrap(
-                                text,
-                                egui::FontId::monospace(12.0),
-                                egui::Color32::BLACK,
-                            )
-                            .size()
-                            .x
+                            f.layout_no_wrap(text, self.cell_font(None).0, egui::Color32::BLACK)
+                                .size()
+                                .x
                         });
-                        self.col_widths[c] = (w + 14.0).clamp(30.0, 400.0);
+                        let old = self.col_widths[c];
+                        let w = (w + 14.0).clamp(30.0, 400.0);
+                        self.col_widths[c] = w;
+                        if self.undo.record_width(c, old, w) {
+                            self.dirty = true;
+                        }
+                    }
+                    if let Some(ws) = done.widths {
+                        // imported <col> widths — merge into the live
+                        // width table (defaults fill any gap)
+                        for (i, w) in ws.iter().enumerate().take(VISIBLE_COLS as usize) {
+                            if *w > 0.0 {
+                                self.col_widths[i] = *w;
+                            }
+                        }
                     }
                     self.bar_buf = self.sheet.raw(&self.selected).to_string();
                     self.busy = false;
@@ -831,14 +1296,15 @@ impl SheetApp {
     }
 
     fn apply_undo(&mut self, ctx: &egui::Context, redo: bool) {
+        let mut widths = self.col_widths.clone();
         self.run_job(
             ctx.clone(),
             if redo { "Redoing…" } else { "Undoing…" },
             move |mut sheet, mut undo| {
                 let changed = if redo {
-                    undo.redo(&mut sheet)
+                    undo.redo(&mut sheet, &mut widths)
                 } else {
-                    undo.undo(&mut sheet)
+                    undo.undo(&mut sheet, &mut widths)
                 };
                 JobDone {
                     sheet: Some(sheet),
@@ -847,6 +1313,8 @@ impl SheetApp {
                     file_path: None,
                     dirty: changed.then_some(true),
                     col_w: None,
+                    widths: changed.then_some(widths),
+                    book: None,
                 }
             },
         );
@@ -868,6 +1336,8 @@ impl SheetApp {
                     file_path: None,
                     dirty: changed.then_some(true),
                     col_w: None,
+                    widths: None,
+                    book: None,
                 }
             },
         );
@@ -921,34 +1391,59 @@ impl SheetApp {
                 file_path: None,
                 dirty: changed.then_some(true),
                 col_w: None,
+                widths: None,
+                book: None,
             }
         });
     }
 
-    /// FontId for a styled cell: the family+variant face when
-    /// registered, else monospace (bold then falls back to faux-bold).
-    fn cell_font(&self, st: Option<&Style>) -> egui::FontId {
-        if let Some(i) = st.and_then(|s| s.font) {
-            let base = rustsheet::model::FONTS.get(i as usize).map(|f| f.0);
-            if let Some(base) = base {
-                let variant = match (
-                    st.map(|s| s.bold).unwrap_or(false),
-                    st.map(|s| s.italic).unwrap_or(false),
-                ) {
-                    (true, true) => format!("{base} Bold Italic"),
-                    (true, false) => format!("{base} Bold"),
-                    (false, true) => format!("{base} Italic"),
-                    (false, false) => base.to_string(),
-                };
-                if self.font_faces.contains(&variant) {
-                    return egui::FontId::new(12.0, egui::FontFamily::Name(variant.into()));
-                }
-                if self.font_faces.contains(base) {
-                    return egui::FontId::new(12.0, egui::FontFamily::Name(base.into()));
+    /// Cell font at the grid's point size: the explicit `FONTS` face
+    /// when styled, else the default face (Calibri/Segoe UI or egui's
+    /// proportional fallback). Returns (font, faux_bold, faux_italic) —
+    /// the faux flags when no real weight/italic face was delivered.
+    fn cell_font(&self, st: Option<&Style>) -> (egui::FontId, bool, bool) {
+        let (bold, italic) = (
+            st.map(|s| s.bold).unwrap_or(false),
+            st.map(|s| s.italic).unwrap_or(false),
+        );
+        let sz = st.and_then(|s| s.font_size).unwrap_or(CELL_PT) * PT2PX;
+        let base = st
+            .and_then(|s| s.font)
+            .and_then(rustsheet::model::font_name)
+            .or_else(|| self.default_face.clone());
+        if let Some(base) = base {
+            let variant = match (bold, italic) {
+                (true, true) => format!("{base} Bold Italic"),
+                (true, false) => format!("{base} Bold"),
+                (false, true) => format!("{base} Italic"),
+                (false, false) => base.clone(),
+            };
+            // Windows names italic faces "Italic" or "Oblique"
+            let is_ital_face = |n: &str| n.contains("Italic") || n.contains("Oblique");
+            for name in [variant.as_str(), base.as_str()] {
+                if self.font_faces.contains(name) {
+                    return (
+                        egui::FontId::new(sz, egui::FontFamily::Name(name.into())),
+                        // the base face landed but bold was asked for —
+                        // no real bold face, simulate with overdraw
+                        bold && !name.contains("Bold"),
+                        // same for italic — painter shears the glyphs
+                        italic && !is_ital_face(name),
+                    );
                 }
             }
         }
-        egui::FontId::monospace(12.0)
+        (egui::FontId::proportional(sz), bold, italic)
+    }
+
+    /// Header/label font — default face at header size.
+    fn header_font(&self) -> egui::FontId {
+        match &self.default_face {
+            Some(name) => {
+                egui::FontId::new(HEADER_SZ, egui::FontFamily::Name(name.as_str().into()))
+            }
+            None => egui::FontId::proportional(HEADER_SZ),
+        }
     }
 
     /// Push a color to the front of an MRU list (deduped, capped at 10 —
@@ -977,6 +1472,55 @@ impl SheetApp {
         self.status = "Styled".into();
     }
 
+    /// Excel's increase/decrease decimal — bumps the decimals of each
+    /// selected cell's number format, keeping the format family. Cells
+    /// with no format switch to Fixed(displayed±1) like Excel on General.
+    fn bump_decimals(&mut self, more: bool) {
+        use rustsheet::model::NumFmt;
+        if self.busy {
+            return;
+        }
+        self.undo.begin_batch();
+        for cell in self.sel_cells() {
+            let st = self.sheet.style(&cell).copied().unwrap_or_default();
+            // decimals currently shown — the start point on General
+            let shown = match self.sheet.value(&cell) {
+                rustsheet::model::Value::Number(n) => {
+                    let s = rustsheet::model::fmt_num(*n);
+                    let mant = s.split('E').next().unwrap_or(&s);
+                    mant.find('.').map(|i| mant.len() - i - 1).unwrap_or(0)
+                }
+                _ => 0,
+            } as u8;
+            let step = |d: u8| {
+                if more {
+                    d.saturating_add(1).min(9)
+                } else {
+                    d.saturating_sub(1)
+                }
+            };
+            let nf = match st.num_fmt {
+                None => NumFmt::Fixed(step(shown)),
+                Some(NumFmt::Fixed(d)) => NumFmt::Fixed(step(d)),
+                Some(NumFmt::Grouped(d)) => NumFmt::Grouped(step(d)),
+                Some(NumFmt::Currency(d, c)) => NumFmt::Currency(step(d), c),
+                Some(NumFmt::Percent(d)) => NumFmt::Percent(step(d)),
+                Some(NumFmt::Date) => NumFmt::Fixed(step(0)),
+            };
+            self.undo.record_style(
+                &mut self.sheet,
+                &cell,
+                Some(Style {
+                    num_fmt: Some(nf),
+                    ..st
+                }),
+            );
+        }
+        self.undo.end_batch();
+        self.dirty = true;
+        self.status = "Decimals".into();
+    }
+
     /// Width of column `c` fitted to the widest displayed cell. The worker
     /// finds the longest display text; `poll_job` measures its exact width.
     fn autofit_col(&mut self, ctx: &egui::Context, c: usize) {
@@ -997,6 +1541,8 @@ impl SheetApp {
                 file_path: None,
                 dirty: None,
                 col_w: Some((c, widest)),
+                widths: None,
+                book: None,
             }
         });
     }
@@ -1103,6 +1649,7 @@ impl SheetApp {
         self.sel_anchor = map(self.sel_anchor);
         self.last_sel = map(self.last_sel);
         self.bar_buf = self.sheet.raw(&self.selected).to_string();
+        let before_w = self.col_widths.clone();
         match op {
             GridOp::InsertCol(i) => {
                 self.col_widths.insert(i as usize, COL_W);
@@ -1114,6 +1661,7 @@ impl SheetApp {
             }
             _ => {}
         }
+        let after_w = self.col_widths.clone();
         self.run_job(ctx.clone(), label, move |mut sheet, mut undo| {
             let before = sheet.clone();
             match op {
@@ -1122,7 +1670,7 @@ impl SheetApp {
                 GridOp::InsertCol(i) => sheet.insert_col(i),
                 GridOp::DeleteCol(i) => sheet.delete_col(i),
             }
-            undo.record_sheet(&before, &sheet);
+            undo.record_sheet(&before, &sheet, &before_w, &after_w);
             JobDone {
                 sheet: Some(sheet),
                 undo: Some(undo),
@@ -1130,6 +1678,8 @@ impl SheetApp {
                 file_path: None,
                 dirty: Some(true),
                 col_w: None,
+                widths: None,
+                book: None,
             }
         });
     }
@@ -1140,13 +1690,15 @@ impl SheetApp {
             ctx.clone(),
             &format!("Loading {}…", path.display()),
             move |old_sheet, old_undo| match load_any(&path) {
-                Ok(sheet) => JobDone {
-                    sheet: Some(sheet),
+                Ok(book) => JobDone {
+                    sheet: None,
                     undo: Some(UndoStack::new()),
                     status: format!("Loaded {}", path.display()),
                     file_path: Some(path),
                     dirty: Some(false),
                     col_w: None,
+                    widths: None,
+                    book: Some(book),
                 },
                 Err(e) => JobDone {
                     sheet: Some(old_sheet),
@@ -1155,9 +1707,160 @@ impl SheetApp {
                     file_path: None,
                     dirty: None,
                     col_w: None,
+                    widths: None,
+                    book: None,
                 },
             },
         );
+    }
+
+    /// Swap the live sheet state with a parked tab's.
+    fn switch_tab(&mut self, ctx: &egui::Context, to: usize) {
+        if to == self.active_tab || self.busy || to >= self.tabs.len() {
+            return;
+        }
+        if self.editing {
+            self.commit(ctx);
+        }
+        self.park_active();
+        self.unpark(to);
+        self.status = self.tabs[to].name.clone();
+        self.sync_extern();
+    }
+
+    /// Move the live sheet state into the active tab's slot, keeping
+    /// the slot's name.
+    fn park_active(&mut self) {
+        let name = self.tabs[self.active_tab].name.clone();
+        self.tabs[self.active_tab] = SheetTab {
+            name,
+            sheet: std::mem::replace(&mut self.sheet, Sheet::new()),
+            undo: std::mem::take(&mut self.undo),
+            col_widths: std::mem::take(&mut self.col_widths),
+            sel: self.selected,
+            scroll: self.scroll,
+        };
+    }
+
+    /// Move a parked tab's state into the live fields, leaving only
+    /// its name in the slot.
+    fn unpark(&mut self, to: usize) {
+        let mut t = SheetTab::default();
+        std::mem::swap(&mut t, &mut self.tabs[to]);
+        self.tabs[to].name = t.name.clone();
+        self.sheet = t.sheet;
+        self.undo = t.undo;
+        self.col_widths = t.col_widths;
+        self.active_tab = to;
+        self.select(t.sel.col, t.sel.row);
+        self.scroll = t.scroll;
+        self.last_sel = self.selected;
+    }
+
+    /// Point the live sheet's `Sheet2!A1` map at the parked tabs'
+    /// cached values. Called whenever the workbook shape or the
+    /// displayed sheet changes — parked sheets refresh on switch-in.
+    fn sync_extern(&mut self) {
+        let self_name = self.tabs[self.active_tab].name.clone();
+        let others: Vec<(&str, &Sheet)> = self
+            .tabs
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| *i != self.active_tab)
+            .map(|(_, t)| (t.name.as_str(), &t.sheet))
+            .collect();
+        self.sheet.set_extern(&self_name, &others);
+    }
+
+    /// Remove tab `i` (never the last one). Formulas referencing it
+    /// die as `#REF!`, like Excel.
+    fn delete_tab(&mut self, ctx: &egui::Context, i: usize) {
+        if self.busy || self.tabs.len() <= 1 || i >= self.tabs.len() {
+            return;
+        }
+        if self.editing {
+            self.commit(ctx);
+        }
+        // park so every sheet (incl. the live one) sits in `tabs`
+        self.park_active();
+        let dead = self.tabs.remove(i).name;
+        for t in &mut self.tabs {
+            retarget_formulas(&mut t.sheet, &dead, None);
+        }
+        let to = if i > self.active_tab {
+            self.active_tab
+        } else if i < self.active_tab {
+            self.active_tab - 1
+        } else {
+            i.min(self.tabs.len() - 1)
+        };
+        self.unpark(to);
+        self.dirty = true;
+        self.status = format!("Deleted {dead}");
+        self.sync_extern();
+    }
+
+    /// Rename tab `i` (unique, non-empty) and rewrite `Old!A1` refs
+    /// in every sheet, like Excel does.
+    fn commit_rename(&mut self, i: usize, new_name: String) {
+        let new_name = new_name.trim();
+        if i >= self.tabs.len() || new_name.is_empty() {
+            return;
+        }
+        let old = self.tabs[i].name.clone();
+        if old == new_name {
+            return;
+        }
+        if self
+            .tabs
+            .iter()
+            .enumerate()
+            .any(|(j, t)| j != i && t.name.eq_ignore_ascii_case(new_name))
+        {
+            self.status = format!("Name \"{new_name}\" already used");
+            return;
+        }
+        self.tabs[i].name = new_name.to_string();
+        for (j, t) in self.tabs.iter_mut().enumerate() {
+            if j == self.active_tab {
+                retarget_formulas(&mut self.sheet, &old, Some(new_name));
+            } else {
+                retarget_formulas(&mut t.sheet, &old, Some(new_name));
+            }
+        }
+        self.dirty = true;
+        self.status = format!("{old} → {new_name}");
+        self.sync_extern();
+    }
+
+    /// Append a fresh tab named SheetN (first free N) and activate it.
+    fn add_tab(&mut self, ctx: &egui::Context) {
+        if self.busy {
+            return;
+        }
+        let name = (1usize..)
+            .map(|i| format!("Sheet{i}"))
+            .find(|n| !self.tabs.iter().any(|t| t.name == *n))
+            .unwrap();
+        self.tabs.push(SheetTab::new(name));
+        self.switch_tab(ctx, self.tabs.len() - 1);
+        self.dirty = true;
+    }
+
+    /// Blank document: fresh sheet, history, path and column widths.
+    fn new_sheet(&mut self) {
+        self.editing = false;
+        self.sheet = Sheet::new();
+        self.undo = UndoStack::new();
+        self.file_path = None;
+        self.col_widths = vec![COL_W; VISIBLE_COLS as usize];
+        self.tabs = vec![SheetTab::new("Sheet1")];
+        self.active_tab = 0;
+        self.clip = None;
+        self.select(0, 0);
+        self.dirty = false;
+        self.sync_extern();
+        self.status = "New sheet".into();
     }
 
     /// Save to the current path, or prompt for one. Returns true when the
@@ -1183,7 +1886,21 @@ impl SheetApp {
             .extension()
             .is_some_and(|e| e.eq_ignore_ascii_case("xlsx"))
         {
-            rustsheet::xlsx_io::save_file(&self.sheet, &path)
+            // the active slot's data lives on self.sheet — borrowed
+            // separately so all tabs serialize from one slice
+            let book: Vec<(&str, &Sheet, &[f32])> = self
+                .tabs
+                .iter()
+                .enumerate()
+                .map(|(i, t)| {
+                    if i == self.active_tab {
+                        (t.name.as_str(), &self.sheet, self.col_widths.as_slice())
+                    } else {
+                        (t.name.as_str(), &t.sheet, t.col_widths.as_slice())
+                    }
+                })
+                .collect();
+            rustsheet::xlsx_io::save_file(&path, &book)
         } else {
             csv_io::save_file(&self.sheet, &path).map_err(|e| e.to_string())
         };
@@ -1208,7 +1925,35 @@ impl SheetApp {
 impl eframe::App for SheetApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         ctx.set_visuals(egui::Visuals::light());
+        // egui's floating scrollbars fade out until hovered — users
+        // can't tell a combo list overflows. Classic persistent bars.
+        ctx.style_mut(|s| s.spacing.scroll.floating = false);
+        // window title: file name, `*` on unsaved changes
+        let title = format!(
+            "{}{} — RustSheet",
+            if self.dirty { "*" } else { "" },
+            self.file_path
+                .as_ref()
+                .and_then(|p| p.file_name())
+                .and_then(|n| n.to_str())
+                .unwrap_or("Sheet")
+        );
+        if title != self.last_title {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
+            self.last_title = title;
+        }
         self.poll_job(ctx);
+        // merge faces discovered by the background font scan
+        if let Some(rx) = &self.font_rx {
+            match rx.try_recv() {
+                Ok(scan) => {
+                    self.font_faces.extend(scan.faces);
+                    self.font_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => self.font_rx = None,
+            }
+        }
 
         // intercept the window close button when there are unsaved changes
         if ctx.input(|i| i.viewport().close_requested()) {
@@ -1221,15 +1966,44 @@ impl eframe::App for SheetApp {
         let ctrl = ctx.input(|i| i.modifiers.ctrl);
         let shift = ctx.input(|i| i.modifiers.shift);
         if !self.busy && ctrl && ctx.input(|i| i.key_pressed(egui::Key::Z)) {
-            self.apply_undo(ctx, shift);
+            // Ctrl+Shift+Z = redo; an empty stack must not even start
+            // the undo job — it flickers the UI for nothing
+            if (shift && self.undo.can_redo()) || (!shift && self.undo.can_undo()) {
+                self.apply_undo(ctx, shift);
+            }
         }
         if !self.busy && ctrl && ctx.input(|i| i.key_pressed(egui::Key::Y)) {
-            self.apply_undo(ctx, true);
+            if self.undo.can_redo() {
+                self.apply_undo(ctx, true);
+            }
         }
 
         // ---- toolbar ----
         egui::TopBottomPanel::top("menu").show(ctx, |ui| {
             ui.horizontal(|ui| {
+                // page-with-plus icon, painted like the other toolbar glyphs
+                let new_btn = ui
+                    .add_sized([26.0, 26.0], egui::Button::new(""))
+                    .on_hover_text("New empty sheet");
+                let c = new_btn.rect.center();
+                let stroke = egui::Stroke::new(1.5, ui.visuals().text_color());
+                let p = ui.painter();
+                p.rect_stroke(
+                    egui::Rect::from_center_size(c - egui::vec2(0.0, 1.0), egui::vec2(13.0, 17.0)),
+                    1.0,
+                    stroke,
+                    egui::StrokeKind::Inside,
+                );
+                let green = egui::Stroke::new(2.0, egui::Color32::from_rgb(33, 115, 70));
+                p.line_segment([c - egui::vec2(4.0, 0.0), c + egui::vec2(4.0, 0.0)], green);
+                p.line_segment([c - egui::vec2(0.0, 4.0), c + egui::vec2(0.0, 4.0)], green);
+                if new_btn.clicked() {
+                    if self.dirty {
+                        self.confirm = Some(Confirm::New);
+                    } else {
+                        self.new_sheet();
+                    }
+                }
                 if ui
                     .add(egui::Button::image(
                         egui::Image::new(egui::include_image!("../assets/open.png"))
@@ -1300,62 +2074,182 @@ impl eframe::App for SheetApp {
                     }
                 }
                 ui.separator();
+                let undo_tip = self
+                    .undo
+                    .undo_desc()
+                    .map(|d| format!("Undo {d}"))
+                    .unwrap_or_else(|| "Nothing to undo".into());
+                let undo_on = self.undo.can_undo() && !self.busy;
                 if ui
-                    .add(egui::Button::image(
-                        egui::Image::new(egui::include_image!("../assets/undo.png"))
-                            .fit_to_exact_size(egui::vec2(20.0, 20.0)),
-                    ))
-                    .on_hover_text("Undo")
+                    .add_enabled(
+                        undo_on,
+                        egui::Button::image(
+                            egui::Image::new(egui::include_image!("../assets/undo.png"))
+                                .fit_to_exact_size(egui::vec2(20.0, 20.0))
+                                .tint(if undo_on {
+                                    egui::Color32::WHITE
+                                } else {
+                                    egui::Color32::from_rgba_unmultiplied(150, 150, 150, 110)
+                                }),
+                        ),
+                    )
+                    .on_hover_text(undo_tip)
                     .clicked()
                 {
                     self.apply_undo(ctx, false);
                 }
+                let redo_tip = self
+                    .undo
+                    .redo_desc()
+                    .map(|d| format!("Redo {d}"))
+                    .unwrap_or_else(|| "Nothing to redo".into());
+                let redo_on = self.undo.can_redo() && !self.busy;
                 if ui
-                    .add(egui::Button::image(
-                        egui::Image::new(egui::include_image!("../assets/redo.png"))
-                            .fit_to_exact_size(egui::vec2(20.0, 20.0)),
-                    ))
-                    .on_hover_text("Redo")
+                    .add_enabled(
+                        redo_on,
+                        egui::Button::image(
+                            egui::Image::new(egui::include_image!("../assets/redo.png"))
+                                .fit_to_exact_size(egui::vec2(20.0, 20.0))
+                                .tint(if redo_on {
+                                    egui::Color32::WHITE
+                                } else {
+                                    egui::Color32::from_rgba_unmultiplied(150, 150, 150, 110)
+                                }),
+                        ),
+                    )
+                    .on_hover_text(redo_tip)
                     .clicked()
                 {
                     self.apply_undo(ctx, true);
                 }
                 ui.separator();
                 // ---- cell formatting ----
-                // font family combobox — only faces that loaded
+                // font family combo — type to filter the list or Enter
+                // any family name (uninstalled workbook fonts accepted,
+                // they just render with the fallback face)
                 {
                     let cur_font = self
                         .sheet
                         .style(&self.selected)
                         .and_then(|s| s.font)
-                        .and_then(|i| rustsheet::model::FONTS.get(i as usize))
-                        .map(|f| f.0)
-                        .unwrap_or("Default");
-                    let avail: Vec<(usize, &'static str)> = rustsheet::model::FONTS
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, f)| self.font_faces.contains(f.0))
-                        .map(|(i, f)| (i, f.0))
-                        .collect();
+                        .and_then(rustsheet::model::font_name)
+                        .unwrap_or_else(|| "Default".to_string());
                     let mut new_font: Option<Option<u8>> = None;
-                    egui::ComboBox::from_id_salt("cell_font")
-                        .width(110.0)
-                        .selected_text(cur_font)
+                    let mut commit_text = false;
+                    let combo = egui::ComboBox::from_id_salt("cell_font")
+                        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                        .width(140.0)
+                        .height(300.0)
+                        .selected_text(&cur_font)
                         .show_ui(ui, |ui| {
-                            if ui
-                                .selectable_label(cur_font == "Default", "Default")
-                                .clicked()
+                            // fixed dropdown height — a filtered list
+                            // shouldn't shrink the open popup
+                            ui.set_min_height(300.0);
+                            let re = ui.add(
+                                egui::TextEdit::singleline(&mut self.font_buf)
+                                    .hint_text(cur_font.as_str())
+                                    .desired_width(120.0),
+                            );
+                            if re.lost_focus()
+                                && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                                && !self.font_buf.trim().is_empty()
+                            {
+                                commit_text = true;
+                            }
+                            ui.separator();
+                            let filter = self.font_buf.trim().to_lowercase();
+                            if filter.is_empty()
+                                && ui
+                                    .selectable_label(cur_font == "Default", "Default")
+                                    .clicked()
                             {
                                 new_font = Some(None);
                             }
-                            for &(i, name) in &avail {
-                                if ui.selectable_label(cur_font == name, name).clicked() {
-                                    new_font = Some(Some(i as u8));
+                            for name in rustsheet::model::font_list() {
+                                if !filter.is_empty() && !name.to_lowercase().contains(&filter) {
+                                    continue;
+                                }
+                                // preview in the face only when one is
+                                // loaded; a registered-but-uninstalled
+                                // name (typed by the user or from a
+                                // workbook) still gets listed
+                                let rt = if self.font_faces.contains(name.as_str()) {
+                                    egui::RichText::new(name.clone())
+                                        .family(egui::FontFamily::Name(name.clone().into()))
+                                } else {
+                                    egui::RichText::new(name.clone())
+                                };
+                                if ui.selectable_label(cur_font == name, rt).clicked() {
+                                    new_font = Some(rustsheet::model::font_index(&name));
                                 }
                             }
                         });
+                    // closed popup → drop stale filter text so the list
+                    // isn't hidden next time
+                    if combo.inner.is_none() {
+                        self.font_buf.clear();
+                    }
+                    if commit_text {
+                        let name = self.font_buf.trim().to_string();
+                        if let Some(i) = rustsheet::model::register_font_family(&name) {
+                            new_font = Some(Some(i));
+                        }
+                        ui.memory_mut(|m| m.close_popup());
+                    }
                     if let Some(f) = new_font {
+                        self.font_buf.clear();
                         self.restyle_sel(|s| s.font = f);
+                    }
+                }
+                // font size combo — type any pt value or pick from
+                // Excel's standard list; "11" shows for cells with no
+                // explicit size
+                {
+                    let cur_sz = self.sheet.style(&self.selected).and_then(|s| s.font_size);
+                    let cur_label = pt_label(cur_sz.unwrap_or(CELL_PT));
+                    let mut new_sz = None;
+                    let mut commit = false;
+                    let combo = egui::ComboBox::from_id_salt("cell_font_sz")
+                        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                        .width(56.0)
+                        .height(300.0)
+                        .selected_text(&cur_label)
+                        .show_ui(ui, |ui| {
+                            ui.set_min_height(300.0);
+                            let re = ui.add(
+                                egui::TextEdit::singleline(&mut self.size_buf)
+                                    .hint_text(&cur_label)
+                                    .desired_width(46.0),
+                            );
+                            if re.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                                commit = true;
+                            }
+                            ui.separator();
+                            for &sz in FONT_SIZES {
+                                if ui
+                                    .selectable_label(cur_sz == Some(sz), pt_label(sz))
+                                    .clicked()
+                                {
+                                    new_sz = Some(sz);
+                                }
+                            }
+                        });
+                    if combo.inner.is_none() {
+                        self.size_buf.clear();
+                    }
+                    if commit {
+                        if let Ok(v) = self.size_buf.trim().parse::<f32>() {
+                            if (4.0..=72.0).contains(&v) {
+                                new_sz = Some(v);
+                            }
+                        }
+                        ui.memory_mut(|m| m.close_popup());
+                    }
+                    if new_sz.is_some() {
+                        self.size_buf.clear();
+                    }
+                    if let Some(sz) = new_sz {
+                        self.restyle_sel(|s| s.font_size = Some(sz));
                     }
                 }
                 let cur_bold = self
@@ -1364,7 +2258,11 @@ impl eframe::App for SheetApp {
                     .map(|s| s.bold)
                     .unwrap_or(false);
                 if ui
-                    .selectable_label(cur_bold, egui::RichText::new("B").strong())
+                    .add(
+                        egui::Button::new(egui::RichText::new("B").strong())
+                            .selected(cur_bold)
+                            .frame(true),
+                    )
                     .on_hover_text("Bold")
                     .clicked()
                 {
@@ -1376,7 +2274,11 @@ impl eframe::App for SheetApp {
                     .map(|s| s.italic)
                     .unwrap_or(false);
                 if ui
-                    .selectable_label(cur_italic, egui::RichText::new("I").italics())
+                    .add(
+                        egui::Button::new(egui::RichText::new("I").italics())
+                            .selected(cur_italic)
+                            .frame(true),
+                    )
                     .on_hover_text("Italic")
                     .clicked()
                 {
@@ -1427,30 +2329,72 @@ impl eframe::App for SheetApp {
                         });
                     }
                 }
-                // number-format picker — the value stays raw; only the
-                // rendered text changes
+                // number-format combo — presets plus a free-text code
+                // typed in Excel syntax (parsed by its shape; e.g.
+                // `#,##0 "kg"` falls back to the grouped form)
                 {
                     let cur_nf = self.sheet.style(&self.selected).and_then(|s| s.num_fmt);
+                    let cur_lbl = cur_nf
+                        .map(|f| f.label())
+                        .unwrap_or_else(|| "General".into());
                     let mut new_nf: Option<Option<rustsheet::model::NumFmt>> = None;
-                    egui::ComboBox::from_id_salt("num_fmt")
+                    let mut commit = false;
+                    let combo = egui::ComboBox::from_id_salt("num_fmt")
+                        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
                         .width(78.0)
-                        .selected_text(
-                            cur_nf
-                                .map(|f| f.label())
-                                .unwrap_or_else(|| "General".into()),
-                        )
+                        .height(300.0)
+                        .selected_text(&cur_lbl)
                         .show_ui(ui, |ui| {
+                            ui.set_min_height(300.0);
+                            // match the font dropdown's width — the short
+                            // fmt labels alone leave it ~100px narrower
+                            ui.set_min_width(180.0);
+                            let re = ui.add(
+                                egui::TextEdit::singleline(&mut self.fmt_buf)
+                                    .hint_text(&cur_lbl)
+                                    .desired_width(90.0),
+                            );
+                            if re.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                                commit = true;
+                            }
+                            ui.separator();
                             if ui.selectable_label(cur_nf.is_none(), "General").clicked() {
                                 new_nf = Some(None);
                             }
-                            for f in rustsheet::model::NumFmt::PRESETS {
-                                if ui.selectable_label(cur_nf == Some(*f), f.label()).clicked() {
-                                    new_nf = Some(Some(*f));
+                            for group in rustsheet::model::NumFmt::PRESET_GROUPS {
+                                ui.separator();
+                                for f in *group {
+                                    if ui.selectable_label(cur_nf == Some(*f), f.label()).clicked()
+                                    {
+                                        new_nf = Some(Some(*f));
+                                    }
                                 }
                             }
                         });
+                    if combo.inner.is_none() {
+                        // next open pre-fills the field with the current
+                        // code — tweaking a format starts from its text
+                        self.fmt_buf = cur_nf.map(|f| f.xlsx_code()).unwrap_or_default();
+                    }
+                    if commit {
+                        let t = self.fmt_buf.trim();
+                        if t.is_empty() {
+                            new_nf = Some(None);
+                        } else if let Some(f) = rustsheet::xlsx_io::parse_fmt_code(t) {
+                            new_nf = Some(Some(f));
+                        }
+                        ui.memory_mut(|m| m.close_popup());
+                    }
                     if let Some(f) = new_nf {
+                        // leave the just-picked code in the field too
+                        self.fmt_buf = f.map(|nf| nf.xlsx_code()).unwrap_or_default();
                         self.restyle_sel(|s| s.num_fmt = f);
+                    }
+                }
+                // increase/decrease decimal — Excel's .0± steppers
+                for (more, tip) in [(true, "Increase decimal"), (false, "Decrease decimal")] {
+                    if decimal_button(ui, more).on_hover_text(tip).clicked() && !self.busy {
+                        self.bump_decimals(more);
                     }
                 }
                 if clear_format_button(ui)
@@ -1492,6 +2436,12 @@ impl eframe::App for SheetApp {
                         .desired_width(f32::INFINITY)
                         .font(egui::TextStyle::Monospace),
                 );
+                // ref boxes below read the bar's buffer while it's edited
+                self.bar_focus = resp.has_focus();
+                // F4 cycles $ anchors on the ref under the caret (Excel)
+                if resp.has_focus() && ui.input(|i| i.key_pressed(egui::Key::F4)) {
+                    f4_cycle(&mut self.bar_buf, resp.id, ui.ctx());
+                }
                 if !self.busy && resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))
                 {
                     let sel = self.selected;
@@ -1508,6 +2458,8 @@ impl eframe::App for SheetApp {
                                 file_path: None,
                                 dirty: changed.then_some(true),
                                 col_w: None,
+                                widths: None,
+                                book: None,
                             }
                         },
                     );
@@ -1518,13 +2470,61 @@ impl eframe::App for SheetApp {
             });
         });
 
+        // ---- sheet tabs ----
+        egui::TopBottomPanel::bottom("tabs").show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                for i in 0..self.tabs.len() {
+                    // inline rename editor replaces the tab label
+                    if self.rename_idx == Some(i) {
+                        let re = ui.add(
+                            egui::TextEdit::singleline(&mut self.rename_buf).desired_width(80.0),
+                        );
+                        if re.lost_focus() || ui.input(|inp| inp.key_pressed(egui::Key::Enter)) {
+                            let name = self.rename_buf.clone();
+                            self.rename_idx = None;
+                            self.commit_rename(i, name);
+                        } else {
+                            re.request_focus();
+                        }
+                        continue;
+                    }
+                    let name = self.tabs[i].name.clone();
+                    let r = ui.selectable_label(i == self.active_tab, &name);
+                    if r.clicked() {
+                        self.switch_tab(ctx, i);
+                    }
+                    if r.double_clicked() {
+                        self.rename_idx = Some(i);
+                        self.rename_buf = name.clone();
+                    }
+                    r.context_menu(|ui| {
+                        if ui.button("Rename").clicked() {
+                            self.rename_idx = Some(i);
+                            self.rename_buf = name.clone();
+                            ui.close_menu();
+                        }
+                        if self.tabs.len() > 1 && ui.button("Delete").clicked() {
+                            self.delete_tab(ctx, i);
+                            ui.close_menu();
+                        }
+                    });
+                }
+                if ui.button("+").on_hover_text("New sheet").clicked() {
+                    self.add_tab(ctx);
+                }
+            });
+        });
+
         // ---- status ----
         egui::TopBottomPanel::bottom("status").show(ctx, |ui| {
             ui.horizontal(|ui| {
-                ui.monospace(if self.is_range() {
-                    format!("{}:{}", self.sel_anchor, self.selected)
-                } else {
-                    self.selected.to_string()
+                ui.monospace({
+                    let prefix = format!("{}!", self.tabs[self.active_tab].name);
+                    if self.is_range() {
+                        format!("{}{}:{}", prefix, self.sel_anchor, self.selected)
+                    } else {
+                        format!("{}{}", prefix, self.selected)
+                    }
                 });
                 ui.separator();
                 let v = self.sheet.value(&self.selected);
@@ -1532,6 +2532,36 @@ impl eframe::App for SheetApp {
                     Value::Empty => String::new(),
                     _ => v.display_fmt(self.sheet.style(&self.selected)),
                 });
+                // range stats, like Excel's status bar; a huge range
+                // (whole column) only reports its size
+                if self.is_range() {
+                    let (c0, c1, r0, r1) = self.sel_range();
+                    let total = (c1 - c0 + 1) as u64 * (r1 - r0 + 1) as u64;
+                    ui.separator();
+                    if total <= 20_000 {
+                        let mut cnt = 0u64;
+                        let mut sum = 0.0f64;
+                        let mut has_num = false;
+                        for row in r0..=r1 {
+                            for col in c0..=c1 {
+                                let v = self.sheet.value(&CellRef { col, row });
+                                if !matches!(v, Value::Empty) {
+                                    cnt += 1;
+                                }
+                                if let Some(n) = v.as_num() {
+                                    sum += n;
+                                    has_num = true;
+                                }
+                            }
+                        }
+                        ui.monospace(format!("Count: {cnt}"));
+                        if has_num {
+                            ui.monospace(format!("Sum: {}", rustsheet::model::fmt_num(sum)));
+                        }
+                    } else {
+                        ui.monospace(format!("{total} cells"));
+                    }
+                }
                 ui.separator();
                 if self.busy {
                     ui.add(egui::Spinner::new().size(14.0));
@@ -1599,6 +2629,8 @@ impl eframe::App for SheetApp {
                                 file_path: None,
                                 dirty: changed.then_some(true),
                                 col_w: None,
+                                widths: None,
+                                book: None,
                             }
                         },
                     );
@@ -1718,38 +2750,56 @@ impl eframe::App for SheetApp {
                             file_path: None,
                             dirty: changed.then_some(true),
                             col_w: None,
+                            widths: None,
+                            book: None,
                         }
                     });
                 }
-                // Home / End / PageUp / PageDown (+Ctrl variants)
+                // Home / End / PageUp / PageDown (+Ctrl variants);
+                // Shift extends the selection instead of collapsing it
                 let page = ((self.area.height() - HEADER_H) / ROW_H).max(1.0) as u32;
-                if ui.input(|i| i.key_pressed(egui::Key::Home)) {
-                    if ctrl {
-                        self.select(0, 0);
+                let go = |app: &mut Self, col: u32, row: u32| {
+                    if ui.input(|i| i.modifiers.shift) {
+                        app.extend_sel(col, row);
                     } else {
-                        self.select(0, self.selected.row);
+                        app.select(col, row);
                     }
+                };
+                if ui.input(|i| i.key_pressed(egui::Key::Home)) {
+                    let row = if ctrl { 0 } else { self.selected.row };
+                    go(self, 0, row);
                 }
                 if ui.input(|i| i.key_pressed(egui::Key::End)) {
-                    if ctrl {
-                        self.select(self.sheet.max_col(), self.sheet.max_row());
+                    let row = if ctrl {
+                        self.sheet.max_row()
                     } else {
-                        self.select(self.sheet.max_col(), self.selected.row);
-                    }
+                        self.selected.row
+                    };
+                    go(self, self.sheet.max_col(), row);
                 }
                 if ui.input(|i| i.key_pressed(egui::Key::PageDown)) {
-                    if ctrl {
-                        self.select(self.selected.col, VISIBLE_ROWS - 1);
+                    let row = if ctrl {
+                        VISIBLE_ROWS - 1
                     } else {
-                        self.select(self.selected.col, self.selected.row.saturating_add(page));
-                    }
+                        self.selected.row.saturating_add(page)
+                    };
+                    go(self, self.selected.col, row);
                 }
                 if ui.input(|i| i.key_pressed(egui::Key::PageUp)) {
-                    if ctrl {
-                        self.select(self.selected.col, 0);
+                    let row = if ctrl {
+                        0
                     } else {
-                        self.select(self.selected.col, self.selected.row.saturating_sub(page));
-                    }
+                        self.selected.row.saturating_sub(page)
+                    };
+                    go(self, self.selected.col, row);
+                }
+                // Ctrl+A: select the used range like Excel's first press;
+                // last_sel pinned so the view doesn't jump to the far
+                // corner — the focused cell stays where it is
+                if ctrl && ui.input(|i| i.key_pressed(egui::Key::A)) {
+                    self.sel_anchor = CellRef { col: 0, row: 0 };
+                    self.extend_sel(self.sheet.max_col(), self.sheet.max_row());
+                    self.last_sel = self.selected;
                 }
                 // typing starts overwrite
                 for ev in &ui.input(|i| i.events.clone()) {
@@ -1782,9 +2832,18 @@ impl eframe::App for SheetApp {
             painter.set_clip_rect(grid);
 
             // --- scroll ---
-            // grid fills the window; consume the wheel wherever the cursor is
-            let d = ui.input(|i| i.raw_scroll_delta);
-            self.scroll -= d;
+            // grid fills the window; consume the wheel wherever the cursor
+            // is — unless it sits on a popup/menu layer (e.g. the open font
+            // dropdown), which owns the wheel itself
+            let wheel_ok = ctx
+                .input(|i| i.pointer.interact_pos())
+                .and_then(|p| ctx.layer_id_at(p))
+                .map(|l| matches!(l.order, egui::Order::Background | egui::Order::Middle))
+                .unwrap_or(true);
+            if wheel_ok {
+                let d = ui.input(|i| i.raw_scroll_delta);
+                self.scroll -= d;
+            }
             let max_x = (content_w - grid.width()).max(0.0);
             let max_y = (content_h - grid.height()).max(0.0);
             self.scroll.x = self.scroll.x.clamp(0.0, max_x);
@@ -1820,8 +2879,10 @@ impl eframe::App for SheetApp {
                 egui::pos2(grid.right(), area.top()),
                 egui::pos2(area.right(), grid.bottom()),
             );
+            // the h-track begins after the row headers — a thumb drawn
+            // inside the header strip shows up as a stray blob
             let htrack = egui::Rect::from_min_max(
-                egui::pos2(area.left(), grid.bottom()),
+                egui::pos2(area.left() + HEADER_W, grid.bottom()),
                 egui::pos2(grid.right(), area.bottom()),
             );
             let vthumb = if max_y > 0.0 {
@@ -1896,23 +2957,79 @@ impl eframe::App for SheetApp {
                 |x: f32, y: f32| egui::pos2(area.left() + x - off.x, area.top() + y - off.y);
 
             // --- column resize drag state ---
+            // use the press origin, not the current pointer: by the time
+            // the drag threshold is crossed the pointer has already moved
+            // away from the boundary it grabbed
             if resp.drag_started() {
-                if let Some(p) = resp.interact_pointer_pos() {
+                if let Some(p) = ui.input(|i| i.pointer.press_origin()) {
+                    // screen-space ly for the fixed header region;
+                    // content-space (with scroll) only for the row index
                     let ly = p.y - area.top();
                     let lx = p.x - area.left() + off.x;
                     if ly < HEADER_H && lx > HEADER_W {
                         // only an actual boundary drag resizes — a drag
                         // starting mid-header selects the column instead
-                        self.resize_col = (0..ncols).find(|&c| (col_x[c + 1] - lx).abs() < 4.0);
+                        let edge = (0..ncols).find(|&c| (col_x[c + 1] - lx).abs() < 4.0);
+                        if let Some(c) = edge {
+                            self.resize_col = Some((c, self.col_widths[c]));
+                        } else if let Some(c) = (0..ncols).find(|&c| lx < col_x[c + 1]) {
+                            if self.editing {
+                                self.commit(ctx);
+                            }
+                            self.hdr_drag = 1;
+                            self.sel_anchor = CellRef {
+                                col: c as u32,
+                                row: VISIBLE_ROWS - 1,
+                            };
+                            self.extend_sel(c as u32, 0);
+                            self.last_sel = self.selected;
+                        }
+                    } else if lx <= HEADER_W && ly > HEADER_H {
+                        let r = ((ly - HEADER_H + off.y) / ROW_H).max(0.0) as u32;
+                        if self.editing {
+                            self.commit(ctx);
+                        }
+                        self.hdr_drag = 2;
+                        self.sel_anchor = CellRef {
+                            col: VISIBLE_COLS - 1,
+                            row: r,
+                        };
+                        self.extend_sel(0, r);
+                        self.last_sel = self.selected;
                     }
                 }
             }
-            if let Some(c) = self.resize_col {
+            // dragging across headers extends the row/column range —
+            // release ends it, suppressing the trailing click
+            if self.hdr_drag != 0 {
+                if pointer_down {
+                    if let Some(p) = pointer_pos {
+                        let lx = p.x - area.left() + off.x;
+                        let ly = p.y - area.top() + off.y;
+                        if self.hdr_drag == 1 {
+                            if let Some(c) = (0..ncols).find(|&c| lx < col_x[c + 1]) {
+                                self.extend_sel(c as u32, 0);
+                            }
+                        } else {
+                            let r = ((ly - HEADER_H) / ROW_H).max(0.0) as u32;
+                            self.extend_sel(0, r);
+                        }
+                    }
+                } else {
+                    self.hdr_drag = 0;
+                    self.suppress_click = true;
+                }
+            }
+            if let Some((c, w0)) = self.resize_col {
                 if resp.dragged() {
                     let dx = ui.input(|i| i.pointer.delta().x);
                     self.col_widths[c] = (self.col_widths[c] + dx).clamp(30.0, 400.0);
                     ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeColumn);
                 } else {
+                    // one undo record per drag, not per pointer delta
+                    if self.undo.record_width(c, w0, self.col_widths[c]) {
+                        self.dirty = true;
+                    }
                     self.resize_col = None;
                 }
             }
@@ -2081,6 +3198,10 @@ impl eframe::App for SheetApp {
                                 .desired_width(rect.width()),
                         );
                         er.request_focus();
+                        // F4 cycles $ anchors on the ref under the caret
+                        if er.has_focus() && ui.input(|i| i.key_pressed(egui::Key::F4)) {
+                            f4_cycle(&mut self.edit_buf, er.id, ui.ctx());
+                        }
                         if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                             self.commit(ctx);
                             self.select(col, row + 1);
@@ -2141,12 +3262,67 @@ impl eframe::App for SheetApp {
                                 _ => egui::pos2(rect.left() + 4.0, rect.center().y),
                             };
                             let st = style;
-                            let font = self.cell_font(st);
-                            let bold = st.map(|s| s.bold).unwrap_or(false)
-                                && st.and_then(|s| s.font).is_none();
-                            let clipped = cell_p.with_clip_rect(rect.shrink(2.0));
-                            clipped.text(pos, align, &text, font.clone(), color);
-                            if bold {
+                            let (font, faux_bold, faux_ital) = self.cell_font(st);
+                            // Excel overflow: text spills over empty
+                            // neighbors in the alignment's direction
+                            // (centered text spills both ways)
+                            let mut clip = rect.shrink(2.0);
+                            let need_w = ui.ctx().fonts(|f| {
+                                f.layout_no_wrap(text.clone(), font.clone(), color).size().x
+                            });
+                            let spare = need_w - (rect.width() - 8.0);
+                            if spare > 0.0 {
+                                let empty =
+                                    |cc: u32| self.sheet.raw(&CellRef { col: cc, row }).is_empty();
+                                if matches!(
+                                    align,
+                                    egui::Align2::LEFT_CENTER | egui::Align2::CENTER_CENTER
+                                ) {
+                                    let mut cc = col + 1;
+                                    let mut extra = 0.0;
+                                    while (cc as usize) < ncols && empty(cc) && extra < spare {
+                                        extra += self.col_widths[cc as usize];
+                                        cc += 1;
+                                    }
+                                    clip.max.x += extra;
+                                }
+                                if matches!(
+                                    align,
+                                    egui::Align2::RIGHT_CENTER | egui::Align2::CENTER_CENTER
+                                ) {
+                                    let mut cc = col.checked_sub(1);
+                                    let mut extra = 0.0;
+                                    while let Some(x) = cc {
+                                        if !empty(x) || extra >= spare {
+                                            break;
+                                        }
+                                        extra += self.col_widths[x as usize];
+                                        cc = x.checked_sub(1);
+                                    }
+                                    clip.min.x -= extra;
+                                }
+                            }
+                            let clipped = cell_p.with_clip_rect(clip);
+                            if faux_ital {
+                                // no italic face — shear the glyphs like
+                                // egui's RichText::italics does
+                                let galley = ui.ctx().fonts(|f| {
+                                    f.layout_job(egui::text::LayoutJob::single_section(
+                                        text.clone(),
+                                        egui::text::TextFormat {
+                                            italics: true,
+                                            font_id: font.clone(),
+                                            color,
+                                            ..Default::default()
+                                        },
+                                    ))
+                                });
+                                let grect = align.anchor_size(pos, galley.size());
+                                clipped.add(egui::Shape::galley(grect.min, galley, color));
+                            } else {
+                                clipped.text(pos, align, &text, font.clone(), color);
+                            }
+                            if faux_bold {
                                 // faux-bold: second pass 1px to the right
                                 clipped.text(pos + egui::vec2(1.0, 0.0), align, text, font, color);
                             }
@@ -2206,6 +3382,52 @@ impl eframe::App for SheetApp {
                         egui::Stroke::new(1.5, egui::Color32::from_rgb(33, 115, 70)),
                         egui::StrokeKind::Inside,
                     );
+                }
+            }
+
+            // Excel-style ref boxes: while a formula is edited (in-cell
+            // or via the formula bar) outline each referenced cell and
+            // range in a cycling color
+            let edit_src = if self.editing {
+                Some(self.edit_buf.as_str())
+            } else if self.bar_focus {
+                Some(self.bar_buf.as_str())
+            } else {
+                None
+            };
+            if let Some(src) = edit_src.filter(|s| s.starts_with('=')) {
+                if let Ok(ast) = rustsheet::formula::parse_formula(&src[1..]) {
+                    let mut spans = Vec::new();
+                    ref_spans(&ast, &mut spans);
+                    let sheet_name = self.tabs[self.active_tab].name.clone();
+                    const REF_COLORS: [egui::Color32; 4] = [
+                        egui::Color32::from_rgb(59, 110, 240),
+                        egui::Color32::from_rgb(22, 163, 74),
+                        egui::Color32::from_rgb(230, 30, 60),
+                        egui::Color32::from_rgb(160, 80, 200),
+                    ];
+                    for (i, (sheet, lo, hi)) in spans.into_iter().enumerate() {
+                        // refs to other sheets get no box here
+                        if sheet.is_some_and(|s| !s.eq_ignore_ascii_case(&sheet_name)) {
+                            continue;
+                        }
+                        if hi.col as usize >= ncols || hi.row >= VISIBLE_ROWS {
+                            continue;
+                        }
+                        let r = egui::Rect::from_min_max(
+                            to_screen(col_x[lo.col as usize], HEADER_H + lo.row as f32 * ROW_H),
+                            to_screen(
+                                col_x[hi.col as usize + 1],
+                                HEADER_H + (hi.row + 1) as f32 * ROW_H,
+                            ),
+                        );
+                        cell_p.rect_stroke(
+                            r,
+                            0.0,
+                            egui::Stroke::new(1.5, REF_COLORS[i % REF_COLORS.len()]),
+                            egui::StrokeKind::Inside,
+                        );
+                    }
                 }
             }
 
@@ -2399,7 +3621,7 @@ impl eframe::App for SheetApp {
                     r.center(),
                     egui::Align2::CENTER_CENTER,
                     CellRef::col_name(c as u32),
-                    egui::FontId::monospace(12.0),
+                    self.header_font(),
                     hdr_fg,
                 );
                 painter.rect_stroke(r, 0.0, hdr_line, egui::StrokeKind::Inside);
@@ -2428,7 +3650,7 @@ impl eframe::App for SheetApp {
                     r.center(),
                     egui::Align2::CENTER_CENTER,
                     format!("{}", row + 1),
-                    egui::FontId::monospace(12.0),
+                    self.header_font(),
                     hdr_fg,
                 );
                 painter.rect_stroke(r, 0.0, hdr_line, egui::StrokeKind::Inside);
@@ -2482,14 +3704,16 @@ impl eframe::App for SheetApp {
                     ui.add_space(8.0);
                     ui.label(egui::RichText::new("Recent changes").strong());
                     for line in [
-                        "Insert/delete rows & columns — right-click a header;",
-                        "formula refs shift, deleted refs become #REF!",
-                        "Copy/cut/paste now carries cell formatting",
-                        "Paste, fill, delete and restyle undo as one step",
-                        "Number formats (0, 0.00, %, date) with XLSX round-trip",
-                        "Click a row/column header to select the whole line",
-                        "Column resize only from a header edge; styled empty",
-                        "cells and formats survive XLSX save/load",
+                        "Multi-tab workbooks — + adds a sheet, double-click",
+                        "a tab renames it; sheets save in one .xlsx",
+                        "Cross-sheet references: Sheet2!A1, 'My Sheet'!A1,",
+                        "2022!B367:2022!B372 — works in ranges and functions",
+                        "Colored outlines mark referenced cells while",
+                        "editing a formula, like Excel does",
+                        "Format dropdown: currencies, free-text codes,",
+                        "and .0+/.0- decimal stepper buttons",
+                        "Blank or numeric-looking text now coerces in",
+                        "arithmetic instead of failing with #ERR!",
                     ] {
                         ui.label(format!("• {line}"));
                     }
@@ -2497,7 +3721,7 @@ impl eframe::App for SheetApp {
                     ui.label(egui::RichText::new("Main features").strong());
                     for line in [
                         "Virtualized 1M-row × 702-col grid, Excel-style theme",
-                        "Formulas: refs, ranges, SUM/AVG/MIN/MAX, comparisons",
+                        "Formulas: refs, ranges, SUM/AVG/AVERAGE/MIN/MAX, comparisons",
                         "Cell styles: bold/italic, fonts, colors, alignment",
                         "Range select, fill handle, copy/cut/paste (TSV)",
                         "XLSX & CSV load/save, computed-CSV export",
@@ -2551,6 +3775,17 @@ impl eframe::App for SheetApp {
                         }
                         None => {}
                     },
+                    Some(Confirm::New) => match save {
+                        Some(true) => {
+                            if self.save_current() {
+                                self.new_sheet();
+                            }
+                        }
+                        Some(false) => {
+                            self.new_sheet();
+                        }
+                        None => {}
+                    },
                     Some(Confirm::Open(p)) => match save {
                         Some(true) => {
                             if self.save_current() {
@@ -2601,19 +3836,39 @@ fn app_icon() -> egui::IconData {
 }
 
 pub fn run() -> eframe::Result<()> {
+    // windows-subsystem builds have no console — panics would die
+    // silently (only exit code 101). Keep the real message + backtrace.
+    let prev = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let mut p = std::env::temp_dir();
+        p.push("rustsheet-panic.log");
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&p)
+        {
+            use std::io::Write;
+            let _ = writeln!(f, "{info}");
+            let _ = writeln!(f, "{}", std::backtrace::Backtrace::force_capture());
+        }
+        prev(info);
+    }));
     eframe::run_native(
         "RustSheet",
         eframe::NativeOptions {
             viewport: egui::ViewportBuilder::default()
                 .with_inner_size([1100.0, 700.0])
+                .with_min_inner_size([320.0, 240.0])
                 .with_icon(app_icon()),
             ..Default::default()
         },
         Box::new(|cc| {
             egui_extras::install_image_loaders(&cc.egui_ctx);
-            let faces = load_system_fonts(&cc.egui_ctx);
+            let (faces, default_face) = load_system_fonts(&cc.egui_ctx);
             let mut app = SheetApp::default();
             app.font_faces = faces;
+            app.default_face = default_face;
+            app.font_rx = Some(spawn_font_scan(cc.egui_ctx.clone()));
             Ok(Box::new(app))
         }),
     )
