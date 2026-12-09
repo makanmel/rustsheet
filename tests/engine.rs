@@ -698,3 +698,64 @@ fn function_now_fractional_serial() {
     assert!(actual >= before && actual <= after);
     assert!(actual.fract() >= 0.0 && actual.fract() < 1.0);
 }
+
+#[test]
+fn google_sheets_formula_date_format_and_blank_condition() {
+    let mut sh = Sheet::new();
+    sh.set_raw(&r("A2"), "2024-01-15");
+    let cases = [
+        (r#"=IF(A2<>"";TEXT(A2;"yyyy-mm");"")"#, "2024-01"),
+        (r#"=TEXT(A2;"yyyy-mm")"#, "2024-01"),
+        (r#"=IF(A2;1;0)"#, "1"),
+        (r#"=IF(0;1)"#, "FALSE"),
+        (r#"=IF(0;1;)"#, ""),
+        (r#"=IF(0;1;"")"#, ""),
+    ];
+    for (formula, expected) in cases {
+        sh.set_raw(&r("B2"), formula);
+        assert_eq!(sh.value(&r("B2")).display(), expected, "{formula}");
+    }
+    sh.set_raw(&r("A2"), "");
+    sh.set_raw(&r("B2"), cases[0].0);
+    assert_eq!(sh.value(&r("B2")), &Value::Text(String::new()));
+}
+
+#[test]
+fn text_common_date_tokens_and_if_coercion() {
+    let mut sh = Sheet::new();
+    sh.set_raw(&r("A2"), "2024-01-05");
+    sh.set_raw(&r("C2"), r#"yyyy" year "mm"#);
+    for (formula, expected) in [
+        (r#"=TEXT(A2;"yyyy")"#, "2024"),
+        (r#"=TEXT(A2;"yy/mm/dd")"#, "24/01/05"),
+        (r#"=TEXT(A2;"m/d/yyyy")"#, "1/5/2024"),
+        (r#"=TEXT(A2;"dd.mm.yyyy")"#, "05.01.2024"),
+        (r#"=TEXT(A2;"YYYY-MM")"#, "2024-01"),
+        (r#"=TEXT(A2;"mm-dd")"#, "01-05"),
+        (r#"=TEXT(A2;"mm")"#, "01"),
+        (r#"=TEXT(A2;"dd")"#, "05"),
+        (r#"=TEXT(A2;"yyyy\-mm\-dd")"#, "2024-01-05"),
+        (r#"=TEXT(A2;C2)"#, "2024 year 01"),
+        (r#"=TEXT(0;"yyyy-mm")"#, "1970-01"),
+        (r#"=TEXT(19723.5;"yyyy-mm-dd")"#, "2024-01-01"),
+        (
+            r#"=TEXT(100000000000000000000;"0.00")"#,
+            "100000000000000000000.00",
+        ),
+        (r#"=IF(1;"yes";"no")"#, "yes"),
+        (r#"=IF(-1;"yes";"no")"#, "yes"),
+        (r#"=IF(0;"yes";"no")"#, "no"),
+        (r#"=IF(DATE(1970;1;1);"yes";"no")"#, "no"),
+        (r#"=IF(A2;TEXT(A2;"yyyy-mm");"")"#, "2024-01"),
+        (r#"=IF(42<>"";1;0)"#, "1"),
+        (r#"=IF(""=42;1;0)"#, "0"),
+        (r#"=IF(0="";1;0)"#, "0"),
+        (r#"=IF(1/0;1;0)"#, "#DIV/0!"),
+    ] {
+        sh.set_raw(&r("B2"), formula);
+        assert_eq!(sh.value(&r("B2")).display(), expected, "{formula}");
+    }
+    sh.set_raw(&r("A2"), r#"="""#);
+    sh.set_raw(&r("B2"), r#"=IF(A2<>"";TEXT(A2;"yyyy-mm");"")"#);
+    assert_eq!(sh.value(&r("B2")), &Value::Text(String::new()));
+}

@@ -525,6 +525,11 @@ impl Sheet {
                     let Value::Text(code) = &vals[1] else {
                         return Value::Error("#ERR!".into());
                     };
+                    if let Some(serial) = vals[0].as_num() {
+                        if let Some(text) = text_date_format(serial, code) {
+                            return Value::Text(text);
+                        }
+                    }
                     let style = Style {
                         num_fmt: parse_fmt_code(code),
                         ..Style::default()
@@ -934,6 +939,62 @@ impl Sheet {
     }
 }
 
+fn text_date_format(serial: f64, code: &str) -> Option<String> {
+    if !serial.is_finite()
+        || serial < (i64::MIN + 1_000_000) as f64
+        || serial > (i64::MAX - 1_000_000) as f64
+    {
+        return None;
+    }
+    let (year, month, day) = civil_from_days(serial.trunc() as i64);
+    let mut chars = code.chars().peekable();
+    let mut out = String::new();
+    let mut has_date = false;
+    while let Some(ch) = chars.next() {
+        match ch {
+            '"' => {
+                let mut closed = false;
+                for literal in chars.by_ref() {
+                    if literal == '"' {
+                        closed = true;
+                        break;
+                    }
+                    out.push(literal);
+                }
+                if !closed {
+                    return None;
+                }
+            }
+            '\\' => out.push(chars.next()?),
+            c if matches!(c.to_ascii_lowercase(), 'y' | 'm' | 'd') => {
+                let token = c.to_ascii_lowercase();
+                let mut count = 1;
+                while chars
+                    .peek()
+                    .is_some_and(|c| c.to_ascii_lowercase() == token)
+                {
+                    chars.next();
+                    count += 1;
+                }
+                let part = match (token, count) {
+                    ('y', 2) => format!("{:02}", year.rem_euclid(100)),
+                    ('y', 4) => format!("{year:04}"),
+                    ('m', 1) => month.to_string(),
+                    ('m', 2) => format!("{month:02}"),
+                    ('d', 1) => day.to_string(),
+                    ('d', 2) => format!("{day:02}"),
+                    _ => return None,
+                };
+                has_date = true;
+                out.push_str(&part);
+            }
+            '-' | '/' | '.' | ' ' | ',' => out.push(ch),
+            _ => return None,
+        }
+    }
+    has_date.then_some(out)
+}
+
 /// Whole days since the epoch for the system clock (no chrono dep).
 fn today_days() -> i64 {
     std::time::SystemTime::now()
@@ -1113,6 +1174,7 @@ impl Value {
         match self {
             Value::Bool(b) => Some(*b),
             Value::Number(n) => Some(*n != 0.0),
+            Value::Date(d) => Some(*d != 0),
             Value::Empty => Some(false),
             _ => None,
         }
@@ -1152,6 +1214,12 @@ fn compare(op: CmpOp, a: &Value, b: &Value) -> Option<bool> {
             CmpOp::Gt => x > y,
             CmpOp::Ge => x >= y,
         });
+    }
+    if matches!(op, CmpOp::Eq | CmpOp::Ne)
+        && ((a.as_num().is_some() && matches!(b, Value::Text(_)))
+            || (b.as_num().is_some() && matches!(a, Value::Text(_))))
+    {
+        return Some(matches!(op, CmpOp::Ne));
     }
     None
 }

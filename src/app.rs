@@ -1,6 +1,7 @@
 use eframe::egui;
 use rustsheet::csv_io;
 use rustsheet::engine::Sheet;
+use rustsheet::find::{Search, next_hit};
 use rustsheet::formula::parse_formula;
 use rustsheet::model::{CellRef, Style, Value};
 use rustsheet::undo::UndoStack;
@@ -369,6 +370,14 @@ pub struct SheetApp {
     default_face: Option<String>,
     /// pending result of the background system-font scan
     font_rx: Option<std::sync::mpsc::Receiver<FontScan>>,
+    find_open: bool,
+    find_text: String,
+    replace_text: String,
+    find_focus: bool,
+    find_hits: Vec<CellRef>,
+    find_dirty: bool,
+    find_advance: bool,
+    reveal_selection: bool,
 }
 
 /// What the last copy/cut put on the clipboard, so a paste back into
@@ -457,6 +466,14 @@ impl Default for SheetApp {
             font_faces: std::collections::HashSet::new(),
             default_face: None,
             font_rx: None,
+            find_open: false,
+            find_text: String::new(),
+            replace_text: String::new(),
+            find_focus: false,
+            find_hits: Vec::new(),
+            find_dirty: true,
+            find_advance: false,
+            reveal_selection: false,
         }
     }
 }
@@ -1217,10 +1234,12 @@ impl SheetApp {
                     self.job_rx = None;
                     self.busy = false;
                     self.status = "Job failed".into();
+                    self.find_advance = false;
                     return;
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => return,
                 Ok(done) => {
+                    let succeeded = done.sheet.is_some();
                     if let Some(book) = done.book {
                         // whole-workbook load — rebuild the tab list;
                         // the active slot's live fields move in below
@@ -1290,9 +1309,142 @@ impl SheetApp {
                     self.bar_buf = self.sheet.raw(&self.selected).to_string();
                     self.busy = false;
                     self.job_rx = None;
+                    self.find_dirty = true;
+                    if std::mem::take(&mut self.find_advance) && succeeded {
+                        self.find_step(false);
+                    }
                 }
             }
         }
+    }
+
+    fn refresh_find(&mut self) {
+        if self.find_dirty {
+            self.find_hits = Search::new(&self.find_text).find_cells(&self.sheet);
+            self.find_dirty = false;
+        }
+    }
+
+    fn find_step(&mut self, backwards: bool) {
+        self.refresh_find();
+        if let Some(hit) = next_hit(&self.find_hits, self.selected, backwards) {
+            self.select(hit.col, hit.row);
+            self.reveal_selection = true;
+        }
+    }
+
+    fn close_find(&mut self, ctx: &egui::Context) {
+        self.find_open = false;
+        self.find_focus = false;
+        ctx.memory_mut(|m| {
+            m.surrender_focus(egui::Id::new("find_text"));
+            m.surrender_focus(egui::Id::new("replace_text"));
+        });
+    }
+
+    fn replace_find(&mut self, ctx: &egui::Context, all: bool) {
+        if self.busy || self.find_text.is_empty() {
+            return;
+        }
+        self.refresh_find();
+        let cells = if all {
+            self.find_hits.clone()
+        } else if self.find_hits.contains(&self.selected) {
+            vec![self.selected]
+        } else {
+            return;
+        };
+        if cells.is_empty() {
+            return;
+        }
+        let search = Search::new(&self.find_text);
+        let replacement = self.replace_text.clone();
+        self.find_advance = !all;
+        self.run_job(ctx.clone(), "Replacing...", move |mut sheet, mut undo| {
+            let changed = search.replace_cells(&mut sheet, &mut undo, &cells, &replacement);
+            JobDone {
+                sheet: Some(sheet),
+                undo: Some(undo),
+                status: format!("Replaced in {changed} cells"),
+                file_path: None,
+                dirty: (changed > 0).then_some(true),
+                col_w: None,
+                widths: None,
+                book: None,
+            }
+        });
+    }
+
+    fn find_bar(&mut self, ctx: &egui::Context) {
+        if !self.find_open {
+            return;
+        }
+        self.refresh_find();
+        egui::TopBottomPanel::top("find_bar").show(ctx, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.add_enabled_ui(!self.busy, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("Find");
+                        let response = ui.add(
+                            egui::TextEdit::singleline(&mut self.find_text)
+                                .id(egui::Id::new("find_text"))
+                                .desired_width(160.0),
+                        );
+                        if self.find_focus && !self.busy {
+                            response.request_focus();
+                            self.find_focus = false;
+                        }
+                        if response.changed() {
+                            self.find_dirty = true;
+                            self.refresh_find();
+                        }
+                        ui.label("Replace with");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.replace_text)
+                                .id(egui::Id::new("replace_text"))
+                                .desired_width(160.0),
+                        );
+                        let current = self
+                            .find_hits
+                            .binary_search_by_key(&(self.selected.row, self.selected.col), |r| {
+                                (r.row, r.col)
+                            })
+                            .ok()
+                            .map(|i| i + 1)
+                            .unwrap_or(0);
+                        ui.label(format!("{current} of {}", self.find_hits.len()));
+                        let has_hits = !self.find_hits.is_empty();
+                        if ui
+                            .add_enabled(has_hits, egui::Button::new("Prev"))
+                            .clicked()
+                        {
+                            self.find_step(true);
+                        }
+                        if ui
+                            .add_enabled(has_hits, egui::Button::new("Next"))
+                            .clicked()
+                        {
+                            self.find_step(false);
+                        }
+                        if ui
+                            .add_enabled(current > 0, egui::Button::new("Replace"))
+                            .clicked()
+                        {
+                            self.replace_find(ctx, false);
+                        }
+                        if ui
+                            .add_enabled(has_hits && !self.busy, egui::Button::new("Replace All"))
+                            .clicked()
+                        {
+                            self.replace_find(ctx, true);
+                        }
+                    });
+                });
+                if ui.button("Close").on_hover_text("Esc").clicked() {
+                    self.close_find(ctx);
+                }
+            });
+        });
     }
 
     fn apply_undo(&mut self, ctx: &egui::Context, redo: bool) {
@@ -1761,6 +1913,7 @@ impl SheetApp {
     /// cached values. Called whenever the workbook shape or the
     /// displayed sheet changes — parked sheets refresh on switch-in.
     fn sync_extern(&mut self) {
+        self.find_dirty = true;
         let self_name = self.tabs[self.active_tab].name.clone();
         let others: Vec<(&str, &Sheet)> = self
             .tabs
@@ -1965,6 +2118,35 @@ impl eframe::App for SheetApp {
         // ---- global keys ----
         let ctrl = ctx.input(|i| i.modifiers.ctrl);
         let shift = ctx.input(|i| i.modifiers.shift);
+        if !self.busy && ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::F)) {
+            if self.editing {
+                self.commit(ctx);
+            } else if self.bar_focus && self.bar_buf != self.sheet.raw(&self.selected) {
+                self.edit_buf = self.bar_buf.clone();
+                self.commit(ctx);
+            }
+            self.bar_focus = false;
+            self.find_open = true;
+            self.find_focus = true;
+            self.find_dirty = true;
+        }
+        if self.find_open
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
+            self.close_find(ctx);
+        } else if self.find_open
+            && !self.busy
+            && !self.editing
+            && !self.bar_focus
+            && self.rename_idx.is_none()
+        {
+            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::SHIFT, egui::Key::Enter)) {
+                self.find_step(true);
+            } else if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)) {
+                self.find_step(false);
+            }
+        }
+
         if !self.busy && ctrl && ctx.input(|i| i.key_pressed(egui::Key::Z)) {
             // Ctrl+Shift+Z = redo; an empty stack must not even start
             // the undo job — it flickers the UI for nothing
@@ -2470,6 +2652,8 @@ impl eframe::App for SheetApp {
             });
         });
 
+        self.find_bar(ctx);
+
         // ---- sheet tabs ----
         egui::TopBottomPanel::bottom("tabs").show(ctx, |ui| {
             ui.horizontal(|ui| {
@@ -2851,7 +3035,8 @@ impl eframe::App for SheetApp {
             // keep selection visible — ONLY when it changed (keyboard nav).
             // Running this every frame would yank scroll back to the selection
             // and make wheel/thumb scrolling impossible.
-            if self.selected != self.last_sel {
+            if self.selected != self.last_sel || self.reveal_selection {
+                self.reveal_selection = false;
                 self.last_sel = self.selected;
                 let sel_w = self.col_widths[self.selected.col as usize];
                 let sel_x0 = col_x[self.selected.col as usize];
@@ -3704,6 +3889,11 @@ impl eframe::App for SheetApp {
                     ui.add_space(8.0);
                     ui.label(egui::RichText::new("Recent changes").strong());
                     for line in [
+                        "Ctrl+F find & replace: next/prev wraps, replace",
+                        "one/all — matches inside formula source too",
+                        "Fixed xlsx load losing <> and quotes from",
+                        "Google Sheets files; TEXT handles yyyy-mm",
+                        "and other yy/mm/dd codes directly",
                         "New functions: MEDIAN, VLOOKUP, HLOOKUP, TEXT,",
                         "LEFT/RIGHT/MID, NOW, CONCAT, SUMIF/COUNTIF,",
                         "TODAY/YEAR/MONTH/DAY",
@@ -3873,4 +4063,80 @@ pub fn run() -> eframe::Result<()> {
             Ok(Box::new(app))
         }),
     )
+}
+
+#[cfg(test)]
+mod find_tests {
+    use super::*;
+
+    fn finish_job(app: &mut SheetApp, ctx: &egui::Context) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while app.busy && std::time::Instant::now() < deadline {
+            app.poll_job(ctx);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(!app.busy, "worker did not finish");
+    }
+
+    #[test]
+    fn google_sheets_formula_commit_keeps_formula_bar_quotes() {
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::default();
+        app.sheet.set_raw(&CellRef { col: 0, row: 1 }, "2024-01-15");
+        app.select(1, 1);
+        let formula = r#"=IF(A2<>"";TEXT(A2;"yyyy-mm");"")"#;
+        app.start_edit(Some(formula.into()));
+        app.commit(&ctx);
+        finish_job(&mut app, &ctx);
+        assert_eq!(app.bar_buf, formula);
+        assert_eq!(app.sheet.raw(&app.selected), formula);
+        assert_eq!(app.sheet.value(&app.selected).display(), "2024-01");
+    }
+
+    #[test]
+    fn replace_advances_refreshes_hits_and_undo_restores_batch() {
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::default();
+        app.find_text = "cat".into();
+        app.replace_text = "dog".into();
+        app.sheet.set_raw(&CellRef { col: 0, row: 0 }, "cat");
+        app.sheet.set_raw(&CellRef { col: 1, row: 0 }, "CAT");
+        app.replace_find(&ctx, false);
+        finish_job(&mut app, &ctx);
+        assert_eq!(app.selected, CellRef { col: 1, row: 0 });
+        assert_eq!(app.find_hits, vec![app.selected]);
+        assert!(app.reveal_selection);
+        assert!(app.dirty);
+        app.replace_find(&ctx, true);
+        finish_job(&mut app, &ctx);
+        app.refresh_find();
+        assert!(app.find_hits.is_empty());
+        app.apply_undo(&ctx, false);
+        finish_job(&mut app, &ctx);
+        app.refresh_find();
+        assert_eq!(app.find_hits, vec![app.selected]);
+    }
+
+    #[test]
+    fn find_updates_on_tab_switch_and_reveals_same_hit() {
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::default();
+        app.find_text = "cat".into();
+        app.sheet.set_raw(&CellRef { col: 0, row: 0 }, "cat");
+        app.find_step(false);
+        assert_eq!(app.selected, CellRef { col: 0, row: 0 });
+        assert!(app.reveal_selection);
+        app.find_open = true;
+        app.close_find(&ctx);
+        assert!(!app.find_open);
+        app.add_tab(&ctx);
+        app.refresh_find();
+        assert!(app.find_hits.is_empty());
+        app.switch_tab(&ctx, 0);
+        app.refresh_find();
+        assert_eq!(app.find_hits.len(), 1);
+        app.new_sheet();
+        app.refresh_find();
+        assert!(app.find_hits.is_empty());
+    }
 }

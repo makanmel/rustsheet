@@ -288,7 +288,7 @@ fn load_sheet_part(
         std::collections::HashMap::new();
     {
         let mut rdr = quick_xml::Reader::from_str(&sheet_xml);
-        rdr.config_mut().trim_text(true);
+        rdr.config_mut().trim_text(false);
         let mut buf = Vec::new();
         let mut cur: Option<Pending> = None;
         // shared by <c> Start and Empty (styled-but-empty writes <c .../>)
@@ -353,6 +353,14 @@ fn load_sheet_part(
                 },
                 Ok(quick_xml::events::Event::Text(e)) => {
                     let t = text_of(&e);
+                    if in_f {
+                        f_text.push_str(&t);
+                    } else if in_v || in_is {
+                        v_text.push_str(&t);
+                    }
+                }
+                Ok(quick_xml::events::Event::GeneralRef(e)) => {
+                    let t = reference_of(&e);
                     if in_f {
                         f_text.push_str(&t);
                     } else if in_v || in_is {
@@ -500,7 +508,7 @@ fn our_formula(excel: &str) -> String {
 fn parse_shared_strings(xml: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut rdr = quick_xml::Reader::from_str(xml);
-    rdr.config_mut().trim_text(true);
+    rdr.config_mut().trim_text(false);
     let mut buf = Vec::new();
     let mut in_si = false;
     let mut in_t = false;
@@ -518,6 +526,11 @@ fn parse_shared_strings(xml: &str) -> Vec<String> {
             Ok(quick_xml::events::Event::Text(e)) => {
                 if in_t {
                     cur.push_str(&text_of(&e));
+                }
+            }
+            Ok(quick_xml::events::Event::GeneralRef(e)) => {
+                if in_t {
+                    cur.push_str(&reference_of(&e));
                 }
             }
             Ok(quick_xml::events::Event::End(e)) => match e.local_name().as_ref() {
@@ -890,6 +903,12 @@ fn text_of(e: &quick_xml::events::BytesText) -> String {
 /// apart at the `first.split(';')` below if left raw.
 fn attr_str(a: &quick_xml::events::attributes::Attribute) -> String {
     quick_xml::escape::unescape(a.value.as_ref())
+        .unwrap_or_default()
+        .into_owned()
+}
+
+fn reference_of(e: &quick_xml::events::BytesRef) -> String {
+    quick_xml::escape::unescape(&format!("&{};", e.as_ref()))
         .unwrap_or_default()
         .into_owned()
 }

@@ -19,6 +19,8 @@ engine/model is covered by unit tests and the UI is a thin shell on top.
   `#CYCLE!` and propagate to dependents.
 - **Formula editing** — formula bar + name box, `F4` cycles `$` anchors under the
   caret, referenced cells get Excel-style colored outlines while you type.
+- **Find & replace** — `Ctrl+F`, case-insensitive over raw cell text (formula
+  source included), next/prev wraps, replace one or all in a single undo step.
 - **Typed values** — numbers, `TRUE`/`FALSE`, dates (`YYYY-MM-DD`), text, plus
   `#ERR!`/`#REF!`/`#DIV/0!`/`#NAME?`/`#CYCLE!` errors. Scientific notation display
   (`6.74E+97`) for extreme magnitudes; 15-significant-digit display suppresses f64 noise.

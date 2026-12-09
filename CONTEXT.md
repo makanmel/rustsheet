@@ -11,7 +11,7 @@ Windows dev box. One binary `rustsheet.exe`.
 ## Commands
 - `cargo run --release` — run (debug is slow on big files)
 - `cargo fmt` after edits — always
-- `cargo check` fast verify; `cargo test` 74 tests, all green
+- `cargo check` fast verify; `cargo test` 86 tests, all green
 - `cargo build --release` FAILS with "Access is denied" while the app is
   running — ask the user to close it first
 
@@ -28,6 +28,8 @@ Windows dev box. One binary `rustsheet.exe`.
   a big-stack thread, `IF/AND/OR/NOT/COUNT/COUNTA/ABS/ROUND`, `Criterion`
   machinery (SUMIF-ready), postfix `%`, blank/numeric-text coercion = 0,
   `insert_row/col`, `delete_row/col`
+- `src/find.rs` — Search over raw text, row-major hits, Unicode-safe literal
+  replacement, wrapping next_hit, undo-batched replacement through typing
 - `src/csv_io.rs` — streaming `;` CSV load/save + computed-values export
 - `src/xlsx_io.rs` — zip+XML load (shared formulas, styles, numFmts,
   multi-sheet), `rust_xlsxwriter` save (cached values)
@@ -57,15 +59,63 @@ Windows dev box. One binary `rustsheet.exe`.
 - `clippy::redundant_field_names` on `Expr::Ref { ref_: .. }` — keep the
   struct literal with the field name or silence the lint
 
-## Current state — v0.3.0 (released)
-GitHub Release v0.3.0 at commit 43d0967 has `rustsheet.exe` attached.
-Feature set: multi-tab workbooks, cross-sheet refs, formula ref outlines
-while editing (F4 $-anchor cycling), num-fmt dropdown (currencies,
-free-text codes, `.0+`/`.0-` steppers), coercion fixes, non-floating
-scrollbars, gated Ctrl+Z/Y, resize-crash fix, min window size.
+## Current state — v0.5.0 (released)
+GitHub Release v0.5.0 has `rustsheet.exe` attached (v0.4.0 = functions,
+v0.3.0 at 43d0967). Feature set: multi-tab workbooks, cross-sheet refs,
+formula ref outlines while editing (F4 $-anchor cycling), num-fmt
+dropdown (currencies, free-text codes, `.0+`/`.0-` steppers), coercion
+fixes, non-floating scrollbars, gated Ctrl+Z/Y, resize-crash fix, min
+window size. v0.4.0 added 9+4 functions (MEDIAN, VLOOKUP/HLOOKUP, TEXT,
+LEFT/RIGHT/MID, NOW, CONCAT, SUMIF/COUNTIF, TODAY/YEAR/MONTH/DAY).
+v0.5.0 adds Ctrl+F find/replace (src/find.rs) and fixes xlsx load of
+GeneralRef entities (Google Sheets <>"" formulas) + TEXT yy/mm/dd codes.
 README/TODO/spec/help dialog were updated with the release.
 
 ## Recent work — 2026-12-09
+- Google Sheets formula backlog item 0 fixed after reproducing with failing
+  tests before production edits. Exact app commit retained formula-bar quotes
+  but evaluated #ERR!; save/reload lost <> (raw became IF(A2"";...)).
+  A desktop/manual GUI run was unavailable; app commit/poll/bar buffer tested.
+- Root cause of XML character loss: quick-xml 0.42 emits GeneralRef separately
+  from Text; load_sheet_part and parse_shared_strings ignored those events.
+  text_of only unescaped Text chunks, so it could not restore dropped events.
+  Loader now appends decoded entities/character refs; text trimming is off
+  for cell/shared-string content to preserve spaces around entity boundaries.
+  our_formula and Expr::to_source were not responsible and remain unchanged.
+- Exact formula evaluation also needed numeric/date-vs-text equality handling:
+  nonblank dates/numbers differ from empty text rather than yielding #ERR!.
+  Bare-reference IF now accepts Date serial 0/nonzero; Number already worked.
+  IF false with absent else -> FALSE, omitted slot -> Empty, "" -> Text("")
+  were already correct and were retained.
+- TEXT yyyy-mm previously mapped to NumFmt::Date and rendered yyyy-mm-dd,
+  NOT General/raw serial as suspected. TEXT now handles yy/yyyy, m/mm, d/dd
+  combinations directly (including separators, escaped/quoted literals);
+  other formats still use the existing numeric formatter. Epoch remains Unix.
+- Added app commit/formula-bar regression, engine format/coercion tests,
+  real XLSX round-trip and entity-encoded XLSX tests (named/numeric refs,
+  quotes, <> and ampersands). cargo fmt/check/test + diff checks pass:
+  86 tests; existing duplicate test-attribute warning remains unrelated.
+
+- Added Ctrl+F find/replace toolbar below the formula bar (active sheet only).
+  Case-insensitive substring search over RAW text includes formula source.
+  Next/Prev and Enter/Shift+Enter wrap row-major; Close/Esc dismiss the bar.
+  Count is selected hit index (0 when selection is not a hit) of total cells.
+- Hit cache refreshes on query changes, completed jobs (including undo/redo),
+  tab switches/new documents/workbook changes through sync_extern.
+  find_step uses normal select plus reveal_selection so a single repeated
+  hit also scrolls back into view after manual scrolling.
+- Replace changes all non-overlapping occurrences in the selected hit then
+  advances after worker completion. Replace All snapshots hits and runs in
+  one run_job with one undo batch. Replacements are literal, preserve styles,
+  re-type values and recalculate via UndoStack::record/Sheet::set_raw.
+  Empty query matches nothing. Whole-cell matching was intentionally skipped.
+- Search uses per-character Unicode lowercase with original byte-boundary
+  mapping; it never slices a UTF-8 character or partially replaces a lowercase
+  expansion. No regex syntax or replacement interpolation.
+- cargo fmt/check/test and git diff --check passed: 81 tests, including five
+  find integration tests and two app worker/cache/scroll-state tests. Existing
+  duplicate #[test] warning remains. GUI interactions not manually exercised.
+
 - Added MEDIAN (shared aggregate collection; even counts average the middle
   pair), VLOOKUP/HLOOKUP, TEXT, Unicode LEFT/RIGHT/MID, NOW, scalar CONCAT.
 - Lookup misses return `#N/A`. Omitted/FALSE fourth arg = exact first match
@@ -85,10 +135,14 @@ README/TODO/spec/help dialog were updated with the release.
   duplicate #[test] warning in tests/formula.rs remains unrelated.
 
 ## Backlog (easiest first, mirrors TODO.md style)
+0. Google Sheets IF/TEXT formula FIXED — ignored XML GeneralRef events
+   dropped operators/entity-encoded quotes; date-vs-empty-text comparison,
+   date truthiness and TEXT year/month token formatting also corrected.
 1. More functions — `SUMIF`/`COUNTIF`/`TODAY`/`YEAR`/`MONTH`/`DAY` DONE.
    `MEDIAN`, `VLOOKUP`/`HLOOKUP`, `TEXT`, `LEFT`/`RIGHT`/`MID`,
    `NOW`, scalar `CONCAT` DONE. Optional follow-up: CONCAT range arguments.
-2. Find & replace (`Ctrl+F`) — iterate `CellRef`s, jump to hits
+2. Find & replace (`Ctrl+F`) DONE — toolbar, raw search, wrapping navigation,
+   single/all replacement with undo. Optional follow-up: whole-cell mode.
 3. Sort range — engine op + toolbar dialog
 4. Row heights — mirror `col_widths` + row-header edge drag
 5. Freeze panes — split cell band into quadrants over existing scroll
