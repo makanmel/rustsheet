@@ -277,7 +277,7 @@ fn xlsx_row_heights_round_trip_points_custom_flags_and_empty_rows() {
     first.set_row_height(0, 72.5);
     first.set_row_height(4999, 48.0);
     let mut second = Sheet::new();
-    second.set_row_height(2, 19.5);
+    second.set_row_height(2, 19.0);
     let path =
         std::env::temp_dir().join(format!("rustsheet_row_heights_{}.xlsx", std::process::id()));
     xlsx_io::save_file(&path, &[("First", &first, &[]), ("Second", &second, &[])]).unwrap();
@@ -295,7 +295,7 @@ fn xlsx_row_heights_round_trip_points_custom_flags_and_empty_rows() {
     std::fs::remove_file(path).unwrap();
     assert!((book[0].1.row_height(0) - 72.5).abs() <= 0.5);
     assert!((book[0].1.row_height(4999) - 48.0).abs() < 0.001);
-    assert!((book[1].1.row_height(2) - 19.5).abs() <= 0.5);
+    assert!((book[1].1.row_height(2) - 19.0).abs() <= 0.5);
     assert_eq!(book[0].1.row_height(2), rustsheet::model::ROW_H_PX);
     assert_eq!(book[1].1.row_height(0), rustsheet::model::ROW_H_PX);
     assert_eq!(book[0].1.row_heights().len(), 2);

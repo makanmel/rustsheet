@@ -3,6 +3,7 @@ use crate::model::{CellRef, Style, Value};
 use crate::undo::UndoStack;
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 
 enum Key {
     Number(f64),
@@ -57,6 +58,27 @@ pub fn sort_range(
     key_offset: u32,
     descending: bool,
 ) -> bool {
+    sort_range_cancel(
+        sheet,
+        undo,
+        range,
+        key_offset,
+        descending,
+        &AtomicBool::new(false),
+    )
+}
+
+/// `cancel` lets a worker abort a huge sort: the flag is polled while
+/// collecting cells and while applying edits — false returns leave the
+/// (cloned) sheet partially processed, which the job then discards.
+pub fn sort_range_cancel(
+    sheet: &mut Sheet,
+    undo: &mut UndoStack,
+    range: (u32, u32, u32, u32),
+    key_offset: u32,
+    descending: bool,
+    cancel: &AtomicBool,
+) -> bool {
     let (a, b, x, y) = range;
     let (c0, c1, r0, r1) = (a.min(b), a.max(b), x.min(y), x.max(y));
     if key_offset > c1 - c0 || r0 == r1 {
@@ -86,6 +108,9 @@ pub fn sort_range(
     let mut rows: BTreeMap<u32, Vec<(u32, CellData)>> = BTreeMap::new();
     let mut edits: BTreeMap<(u32, u32), CellData> = BTreeMap::new();
     for (r, cell) in sheet.iter_cells() {
+        if cancel.load(AtomicOrdering::Relaxed) {
+            return false;
+        }
         if (c0..=c1).contains(&r.col) && (r0..=r1).contains(&r.row) {
             rows.entry(r.row).or_default().push((
                 r.col,
@@ -103,7 +128,13 @@ pub fn sort_range(
     }
     let mut changed = false;
     undo.begin_batch();
+    let mut n = 0u64;
     for ((row, col), (raw, style)) in edits {
+        n += 1;
+        if n % 8192 == 0 && cancel.load(AtomicOrdering::Relaxed) {
+            undo.end_batch();
+            return false;
+        }
         let cell = CellRef { col, row };
         changed |= undo.record(sheet, &cell, &raw);
         changed |= undo.record_style(sheet, &cell, style);

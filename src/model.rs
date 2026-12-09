@@ -4,7 +4,8 @@ use std::str::FromStr;
 /// Default column width in screen pixels — used by the grid and by
 /// xlsx IO to decide which widths are worth writing to `<col>`.
 pub const COL_W_PX: f32 = 90.0;
-pub const ROW_H_PX: f32 = 24.0;
+/// Excel's default row height: 15pt = 20px.
+pub const ROW_H_PX: f32 = 20.0;
 pub const MAX_ROW_H_PX: f32 = 546.0;
 
 /// A1-style cell reference. col/row are 0-based.

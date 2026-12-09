@@ -126,3 +126,64 @@ fn row_height_structural_undo_uses_sheet_snapshot() {
     assert!(undo.redo(&mut sheet, &mut []));
     assert!(sheet.row_heights().is_empty());
 }
+
+#[test]
+fn style_only_undo_never_touches_raws() {
+    use rustsheet::model::Style;
+    let mut sheet = Sheet::new();
+    let mut undo = UndoStack::new();
+    // styling a raw-free cell must not create a cell entry on undo —
+    // the old code ran set_raw("") which removed styled-but-empty cells
+    undo.record_style(&mut sheet, &r("C3"), Some(Style::default()));
+    assert!(sheet.cell(&r("C3")).is_some());
+    assert!(undo.undo(&mut sheet, &mut []));
+    assert!(sheet.cell(&r("C3")).is_none());
+    assert!(undo.redo(&mut sheet, &mut []));
+    assert!(sheet.cell(&r("C3")).is_some());
+
+    // a style batch over real cells undoes preserving every raw —
+    // and completes without re-parsing them (the bug made undo slower
+    // than the apply because every cell re-ran set_raw + recalc)
+    let mut undo = UndoStack::new();
+    undo.record(&mut sheet, &r("A1"), "=1+1");
+    undo.record(&mut sheet, &r("B2"), "hello");
+    undo.begin_batch();
+    for cell in [r("A1"), r("B2")] {
+        undo.record_style(&mut sheet, &cell, Some(Style::default()));
+    }
+    undo.end_batch();
+    assert!(undo.undo(&mut sheet, &mut []));
+    assert_eq!(sheet.raw(&r("A1")), "=1+1");
+    assert_eq!(sheet.raw(&r("B2")), "hello");
+    assert!(undo.redo(&mut sheet, &mut []));
+}
+
+#[test]
+fn undo_cancel_aborts_and_keeps_the_stack_consistent() {
+    use std::sync::atomic::AtomicBool;
+    let mut sheet = Sheet::new();
+    let mut undo = UndoStack::new();
+    undo.begin_batch();
+    for i in 0..4 {
+        undo.record(&mut sheet, &CellRef { col: 0, row: i }, &format!("v{i}"));
+    }
+    undo.end_batch();
+
+    // flag already set — the batch aborts, the edit goes back on the
+    // stack and the (cloned) sheet would be discarded by the job
+    let cancel = AtomicBool::new(true);
+    assert!(!undo.undo_cancel(&mut sheet, &mut [], &cancel));
+    assert!(undo.can_undo());
+    assert!(!undo.can_redo());
+
+    // a normal undo right after still applies the whole batch
+    assert!(undo.undo(&mut sheet, &mut []));
+    for i in 0..4 {
+        assert_eq!(sheet.raw(&CellRef { col: 0, row: i }), "");
+    }
+
+    // and redo_cancel honors a clear flag
+    let cancel = AtomicBool::new(false);
+    assert!(undo.redo_cancel(&mut sheet, &mut [], &cancel));
+    assert_eq!(sheet.raw(&CellRef { col: 0, row: 3 }), "v3");
+}

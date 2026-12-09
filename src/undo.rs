@@ -1,12 +1,16 @@
 use crate::engine::Sheet;
 use crate::model::{CellRef, Style};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Clone)]
 enum Edit {
     Cell {
         cell: CellRef,
-        old_raw: String,
-        new_raw: String,
+        /// Arc like Cell.raw — style edits alias the same allocation
+        /// instead of cloning the text twice per cell
+        old_raw: Arc<str>,
+        new_raw: Arc<str>,
         /// Some((before, after)) for style-only edits
         style: Option<(Option<Style>, Option<Style>)>,
     },
@@ -105,15 +109,18 @@ impl UndoStack {
     /// Apply `new_raw` to `cell` and push the inverse onto the undo stack.
     /// Returns `true` when the cell actually changed (no-op raws return false).
     pub fn record(&mut self, sheet: &mut Sheet, cell: &CellRef, new_raw: &str) -> bool {
-        let old_raw = sheet.raw(cell).to_string();
-        if old_raw == new_raw.trim() {
+        let old_raw: Arc<str> = sheet
+            .cell(cell)
+            .map(|c| c.raw.clone())
+            .unwrap_or_else(|| "".into());
+        if &*old_raw == new_raw.trim() {
             return false;
         }
         sheet.set_raw(cell, new_raw);
         self.push_edit(Edit::Cell {
             cell: *cell,
             old_raw,
-            new_raw: new_raw.trim().to_string(),
+            new_raw: new_raw.trim().into(),
             style: None,
         });
         true
@@ -133,7 +140,13 @@ impl UndoStack {
             return false;
         }
         sheet.set_style(cell, new_style);
-        let raw = sheet.raw(cell).to_string();
+        // style edits can't change the raw — alias the cell's Arc so
+        // both fields share one allocation (and a pointer compare
+        // later tells undo_edit the raw is untouched)
+        let raw: Arc<str> = sheet
+            .cell(cell)
+            .map(|c| c.raw.clone())
+            .unwrap_or_else(|| "".into());
         self.push_edit(Edit::Cell {
             cell: *cell,
             new_raw: raw.clone(),
@@ -200,19 +213,47 @@ impl UndoStack {
     }
 
     pub fn undo(&mut self, sheet: &mut Sheet, widths: &mut [f32]) -> bool {
+        self.undo_cancel(sheet, widths, &AtomicBool::new(false))
+    }
+
+    pub fn redo(&mut self, sheet: &mut Sheet, widths: &mut [f32]) -> bool {
+        self.redo_cancel(sheet, widths, &AtomicBool::new(false))
+    }
+
+    /// Undo with a cancellation flag — worker jobs poll it between
+    /// batch entries so a huge restyle can abort. An aborted edit goes
+    /// back on the stack and the caller drops the half-applied sheet
+    /// clone, so the app keeps its pre-job state.
+    pub fn undo_cancel(
+        &mut self,
+        sheet: &mut Sheet,
+        widths: &mut [f32],
+        cancel: &AtomicBool,
+    ) -> bool {
         let Some(e) = self.undo.pop() else {
             return false;
         };
-        Self::undo_edit(&e, sheet, widths);
+        if !Self::undo_edit(&e, sheet, widths, cancel) {
+            self.undo.push(e);
+            return false;
+        }
         self.redo.push(e);
         true
     }
 
-    pub fn redo(&mut self, sheet: &mut Sheet, widths: &mut [f32]) -> bool {
+    pub fn redo_cancel(
+        &mut self,
+        sheet: &mut Sheet,
+        widths: &mut [f32],
+        cancel: &AtomicBool,
+    ) -> bool {
         let Some(e) = self.redo.pop() else {
             return false;
         };
-        Self::redo_edit(&e, sheet, widths);
+        if !Self::redo_edit(&e, sheet, widths, cancel) {
+            self.redo.push(e);
+            return false;
+        }
         self.undo.push(e);
         true
     }
@@ -224,15 +265,21 @@ impl UndoStack {
         dst[..n].copy_from_slice(&src[..n]);
     }
 
-    fn undo_edit(e: &Edit, sheet: &mut Sheet, widths: &mut [f32]) {
+    /// Returns false when `cancel` aborted a batch part-way through.
+    /// Single edits can't be interrupted, so they always return true.
+    fn undo_edit(e: &Edit, sheet: &mut Sheet, widths: &mut [f32], cancel: &AtomicBool) -> bool {
         match e {
             Edit::Cell {
                 cell,
                 old_raw,
+                new_raw,
                 style,
-                ..
             } => {
-                sheet.set_raw(cell, old_raw);
+                // style-only edit: the raw never changed — set_raw would
+                // force a pointless re-parse + full recalc per cell
+                if old_raw != new_raw {
+                    sheet.set_raw(cell, old_raw);
+                }
                 if let Some((old, _)) = style {
                     sheet.set_style(cell, *old);
                 }
@@ -253,21 +300,27 @@ impl UndoStack {
             }
             Edit::Batch(edits) => {
                 for e in edits.iter().rev() {
-                    Self::undo_edit(e, sheet, widths);
+                    if cancel.load(Ordering::Relaxed) || !Self::undo_edit(e, sheet, widths, cancel)
+                    {
+                        return false;
+                    }
                 }
             }
         }
+        true
     }
 
-    fn redo_edit(e: &Edit, sheet: &mut Sheet, widths: &mut [f32]) {
+    fn redo_edit(e: &Edit, sheet: &mut Sheet, widths: &mut [f32], cancel: &AtomicBool) -> bool {
         match e {
             Edit::Cell {
                 cell,
+                old_raw,
                 new_raw,
                 style,
-                ..
             } => {
-                sheet.set_raw(cell, new_raw);
+                if old_raw != new_raw {
+                    sheet.set_raw(cell, new_raw);
+                }
                 if let Some((_, new)) = style {
                     sheet.set_style(cell, *new);
                 }
@@ -286,10 +339,14 @@ impl UndoStack {
             }
             Edit::Batch(edits) => {
                 for e in edits {
-                    Self::redo_edit(e, sheet, widths);
+                    if cancel.load(Ordering::Relaxed) || !Self::redo_edit(e, sheet, widths, cancel)
+                    {
+                        return false;
+                    }
                 }
             }
         }
+        true
     }
 
     pub fn clear(&mut self) {

@@ -61,21 +61,22 @@ Windows dev box. One binary `rustsheet.exe`.
 - `clippy::redundant_field_names` on `Expr::Ref { ref_: .. }` — keep the
   struct literal with the field name or silence the lint
 
-## Current state — v0.6.0 (released)
-GitHub Release v0.6.0 has `rustsheet.exe` attached (v0.5.0 = find/replace
-+ xlsx GeneralRef fix, v0.4.0 = functions, v0.3.0 at 43d0967). v0.6.0
-adds: row heights (header-edge drag + xlsx round-trip, src RowLayout),
-stable range sort (src/sort.rs, toolbar dialog), IFERROR/ISERROR, MATCH/
-ISBLANK/ARRAYFORMULA-blank pattern, whole-column `A:D`/`'Sheet'!$B:$D`
-refs (Expr::ColumnRange), ROUNDUP/ROUNDDOWN, INT/CEILING/FLOOR (simple
-sign rule — see 0d note below), `&` concat operator (Expr::Concat,
-between + and comparisons), doubled-quote string literals for GS exports.
+## Current state — v0.7.0 (released)
+GitHub Release v0.7.0 has `rustsheet.exe` attached (v0.6.0 = row
+heights + sort + functions + whole-col refs + & concat, v0.5.0 =
+find/replace, v0.3.0 at 43d0967). v0.7.0 adds: huge-selection guard
+(>1M-cell mutations prompt Used-range-only/Continue/Cancel via
+pending_big/BigOp), all range mutations (restyle/clear/decimals/
+delete/fill/paste/sort) moved onto run_job workers with an
+Arc<AtomicBool> cancel flag + "Working… [Cancel]" overlay, fast
+style-only undo (Arc<str> raws in Edit::Cell, set_raw skipped when
+raw unchanged), UI chrome font 12px and ROW_H_PX = 20 (Excel's 15pt).
 About/README/SPEC updated with the release.
 
 ## Recent work — 2026-12-09
 - Backlog 4 DONE: Sheet owns sparse FxHashMap<u32,f32> row_heights with
-  row_height / row_heights / set_row_height APIs. ROW_H_PX = 24 default;
-  default-valued overrides are removed. Nonfinite/nonpositive heights and
+  row_height / row_heights / set_row_height APIs. ROW_H_PX = 20 default,
+  matching Excel's 15pt = 20px; default-valued overrides are removed. Nonfinite/nonpositive heights and
   rows outside XLSX bounds are rejected; valid sizes clamp to 1..546px.
   Height-only rows do not change the used-cell/CSV bounding box.
 - Row-header BOTTOM-edge drag uses a 4px zone and ResizeVertical cursor.
@@ -94,15 +95,55 @@ About/README/SPEC updated with the release.
   Edit::Height stores resize inverse without duplicating the whole sheet.
 - XLSX emits per-row ht/customHeight via rust_xlsxwriter, including empty rows;
   loader reads ht on both Start and Empty row tags. Units: points *4/3 -> px,
-  px *3/4 -> points. Exported default is explicitly 24px (writer default was
-  20px). rust_xlsxwriter 0.105 quantizes heights to whole px even through its
-  point API: fractional-height round-trips tolerate 0.5px. CSV, like column
-  widths/styles, remains data-only and does not persist layout metadata.
+  px *3/4 -> points. Exported default is ROW_H_PX (20px, writer default was
+  already 20px / 15pt = Excel's). Imported files without ht overrides now
+  display at the same default Excel uses. rust_xlsxwriter 0.105 quantizes
+  heights to whole px even through its point API: fractional heights can
+  round-trip to the default and get dropped (19.5px -> 20px); tests use
+  non-default-rounding values. CSV, like column widths/styles, remains
+  data-only and does not persist layout metadata.
 - Added nine regressions: model defaults/validation and structural shifts,
   undo/redo batch and sheet snapshots, tall-row/sparse layout math, worker/tab
   lifecycle, XLSX multi-sheet/empty-row round-trips and ht attribute parsing.
   cargo fmt/check/test: 137 tests pass; existing duplicate #[test] warning
   remains unrelated. Manual GUI drag smoke test not performed. No commits.
+- UI chrome font now UI_SZ = 12px (Excel ~9pt) via style_mut text_styles in
+  update(): Body/Button/Small/Heading proportional, Monospace 12px. The
+  in-cell editor and formula bar TextEdits use an explicit
+  FontId::proportional(CELL_PT * PT2PX) so they keep cell-size text instead
+  of shrinking with TextStyle::Monospace. egui widgets vertically center
+  text in rows/buttons/combos; grid headers already paint CENTER_CENTER.
+  HEADER_SZ is now UI_SZ (12px) — col/row header labels draw at chrome
+  size, not the 11pt workbook font.
+- Backlog 4e DONE: huge-selection guard + cancellable jobs + fast style undo.
+  Edit::Cell raws are now Arc<str> aliasing the cell's own Arc (record_style
+  no longer clones raw twice per edit); undo_edit/redo_edit skip set_raw
+  when old_raw == new_raw, so a 250k-cell restyle undoes without re-parsing
+  or recalcing. run_job closures take a third &AtomicBool arg — set up a
+  fresh flag per job (job_cancel/job_started fields) and JobDone::cancelled()
+  returns sheet/undo None so an abort keeps the pre-job state. Long loops
+  poll every ~8192 cells: restyle/clear-fmt/decimals/delete workers, autofill
+  steps, paste fields + cut-source clear, sort_range_cancel's collect/apply
+  loops, and undo_cancel/redo_cancel between batch entries (aborted edit is
+  pushed back; the half-applied clone is discarded anyway).
+- Style/clear-format/decimals/Delete moved OFF the UI thread into
+  restyle_apply/clear_fmt_apply/delete_apply/decimals_apply workers
+  iterating (c0,c1,r0,r1) directly — sel_cells() is gone, nothing
+  materializes a CellRef per cell before the guard. HUGE_SEL = 1M gates
+  restyle_sel, clear_fmt, bump_decimals, delete_sel, autofill (step count),
+  paste (field count) and the Sort button; over the gate a "Large
+  selection" modal offers Used range only (used_sel_range() = sel ∩
+  used+1 margin, None disables the button) / Continue anyway / Cancel,
+  then finish_big replays a BigOp. While busy the update loop
+  request_repaint_after(150ms) — otherwise no frames fire mid-job — and a
+  "Working… [Cancel]" Area shows after 300ms. Paste's used-only cap limits
+  written rows/cols; Fill clamps the target cell. Note: the modal itself
+  can't be unit-tested (egui); regressions cover range_cells, the
+  used-range clamp incl. no-overlap -> None, style-only undo (raw-free
+  cells stay cell-free — the old set_raw("") removed styled-empty cells),
+  and undo_cancel stack consistency. Copy of a huge selection still
+  materializes sel_tsv/sel_styles — out of scope. cargo fmt/check/test:
+  142 tests pass.
 
 - Backlog 0e DONE: & string concatenation via Expr::Concat. Left-associative
   parser layer between arithmetic and comparison: A1&B1+C1 -> A1&(B1+C1).
@@ -330,8 +371,44 @@ About/README/SPEC updated with the release.
     selection or value change over cached Values (numbers+dates count
     for sum, all nonempty for count); empty/single-cell selection shows
     nothing
+4d. Document tabs (multiple open workbooks) — new DocTab struct parking
+    {sheet, undo, col_widths, tabs, active_tab, sel, sel_anchor, scroll,
+    last_sel, file_path, dirty, bar_buf, find_hits/find_dirty}; the
+    ACTIVE doc keeps its state on SheetApp's existing flat fields and
+    swaps on switch (same pattern SheetTab uses for sheets — avoids a
+    self.doc() rename everywhere). clip + pick_* + find_text stay
+    app-global so copy/paste works across docs. Tab strip above the
+    sheet tabs: file name or "Untitled N", '*' on dirty, [x] close.
+    New/Open create a doc (New parks current, Open replaces flow);
+    close with unsaved changes reuses Confirm dialog. Editing/drag
+    states (resize_*, sel_drag, fill_drag, grid_menu) reset on switch.
+    Keys: Ctrl+Tab / Ctrl+Shift+Tab cycle docs; Ctrl+PgUp/PgDn AND
+    Ctrl+` cycle sheets within the active doc (Excel uses PgUp/PgDn;
+    ` is a laptop-friendly alias). Careful: Ctrl+Tab must be read via
+    ctx.input before any widget swallows it; focus formula-bar caveat
+4e. DONE — huge-selection guard + cancellable jobs + fast style undo.
+    Shipped: >1M-cell gate with Used-range-only/Continue/Cancel modal
+    (pending_big: Option<BigOp>, finish_big, used_sel_range); worker-
+    based style/clear/decimals/delete with cancel polling; Arc<AtomicBool>
+    through run_job (3rd closure arg) + Working overlay; Arc<str> raws in
+    Edit::Cell; set_raw skipped when raw unchanged. Residual risk: past
+    the gate a 702M-cell apply still materializes per-cell entries —
+    the real fix is 4f's row/column style defaults. Copy/cut paths
+    (sel_tsv/sel_styles) still materialize per-cell on huge selections.
+4f. Column/row style defaults (the Excel-correct fix for 4e) — Style
+    lookup chains cell -> row -> column -> sheet default; Sheet keeps
+    sparse col_styles/row_styles maps. Select-all + font writes ONE
+    record, no per-cell allocation, and cells typed later inherit —
+    xlsx <col style=> round-trips it. Paint/display_fmt and
+    toolbar reads walk the chain; keep cell-level wins over row/col
 5. Freeze panes — split cell band into quadrants over existing scroll
 6. Named ranges — name->range map resolved in parser
 7. AutoFilter — header dropdown + hidden-row set
 8. Conditional formatting — paint-time style rules
 9. Charts — egui_plot widget over a selected range
+10. AI assist (opt-in, Gemini API key like JoulesTracker) — ureq +
+    serde_json only, call inside run_job so UI stays responsive; key from
+    GEMINI_API_KEY env / settings field, feature hidden when unset.
+    Scope: NL->formula (verify parse_formula on the reply before
+    inserting), explain-formula for the active cell, optional AI fill by
+    example later. App stays fully functional offline
