@@ -61,17 +61,59 @@ Windows dev box. One binary `rustsheet.exe`.
 - `clippy::redundant_field_names` on `Expr::Ref { ref_: .. }` — keep the
   struct literal with the field name or silence the lint
 
-## Current state — v0.7.0 (released)
-GitHub Release v0.7.0 has `rustsheet.exe` attached (v0.6.0 = row
-heights + sort + functions + whole-col refs + & concat, v0.5.0 =
-find/replace, v0.3.0 at 43d0967). v0.7.0 adds: huge-selection guard
-(>1M-cell mutations prompt Used-range-only/Continue/Cancel via
-pending_big/BigOp), all range mutations (restyle/clear/decimals/
-delete/fill/paste/sort) moved onto run_job workers with an
-Arc<AtomicBool> cancel flag + "Working… [Cancel]" overlay, fast
-style-only undo (Arc<str> raws in Edit::Cell, set_raw skipped when
-raw unchanged), UI chrome font 12px and ROW_H_PX = 20 (Excel's 15pt).
+## Current state — v0.8.0 (released)
+GitHub Release v0.8.0 has `rustsheet.exe` attached (v0.7.0 = huge-
+selection guard + cancellable ops + fast style undo, v0.6.0 = row
+heights + sort, v0.3.0 at 43d0967). v0.8.0 adds: cell borders —
+Copy `Option<BorderSet>` of four `Option<BorderEdge>` sides
+(Thin/Medium/Thick + optional color), Borders dropdown
+(All/Outside/Thick outside/Bottom/None) via a position-aware worker +
+BigOp replay, post-range-frame paint pass, xlsx borders/borderId
+round-trip; Merge & Center — `merges` anchor->Merged{w,h,saved} +
+`covered` index on Sheet, stashed covered raws restore on
+unmerge/undo (Excel drops them permanently — ours doesn't), toolbar
+toggle + hidden-content confirm, covered cells skip paint/input with
+click/typing redirecting to anchor, merges shift/grow/shrink/drop on
+row/col ops, xlsx <mergeCell> round-trip, Edit::Merge one-step undo.
 About/README/SPEC updated with the release.
+
+## Recent work — 2026-02-13
+- Backlog 4b DONE: Merge & Center. Sheet keeps `merges` (anchor ->
+  Merged{w,h,saved}) plus a `covered` covered->anchor index. Merging
+  moves covered cells' raws into the record's `saved` stash and leaves
+  the cell-map entries/styles in place — unlike Excel's permanent
+  drop, unmerge and undo write them back, so Edit::Merge{anchor,w,h,
+  added} is a single symmetric step (undo of merge = unmerge + stash
+  restore, no separate cell edits). merge() rejects 1x1, out-of-xlsx-
+  bounds, overlapping and >MAX_MERGE_CELLS (100k) spans; insert/delete
+  rows/cols shift anchors, grow merges on interior inserts and shrink/
+  drop them on deletes (shift_grid remap).
+- Merge & Center toolbar toggle next to Borders lights when the
+  selection is exactly one merge (click = unmerge); otherwise it merges
+  the sel rect. Hidden-content merges get a confirm dialog listing the
+  count (merge_confirm field). Rendering: the per-cell loop skips merge
+  members; a dedicated pass after borders blanks the whole merge box
+  (covering interior grid lines + covered borders), re-draws the
+  anchor's borders on the box perimeter, tints on box ∩ selection,
+  frames + fill-handles the active merge and either hosts the in-cell
+  editor at box size or centers the anchor's text (faux bold/italic
+  preserved). A range-frame edge crossing a merge interior gets
+  blanked — cosmetic, accepted.
+- Click/select on any merge member selects anchor + whole-box range;
+  typing/F2 redirects to the anchor. Copy TSV emits "" for covered
+  cells (grid shape kept, v1 has no merged-block paste); fill/autofill
+  and paste treat merge members as ordinary cells — documented choice,
+  content written under a merge stays hidden but survives.
+- XLSX: write_sheet calls ws.merge_range per merge BEFORE the cell
+  loop so anchor writes win over its styled blanks; loader collects
+  <mergeCell ref> into rects and applies them after finish_bulk,
+  skipping overlaps/garbage like Excel's tolerant loader. CSV ignores
+  merges (data-only). Edit::Merge describe = "merge/unmerge cells".
+- Regressions: engine tests for stash/unmerge restore + dependent
+  recalc, rejection cases, insert/delete grow-shrink-drop, style
+  retention; undo test covering merge+unmerge both directions;
+  xlsx tests for mergeCell round-trip and tolerant overlap/malformed
+  load. cargo fmt/check/test green (148 tests). Uncommitted.
 
 ## Recent work — 2026-12-09
 - Backlog 4 DONE: Sheet owns sparse FxHashMap<u32,f32> row_heights with
@@ -356,16 +398,24 @@ About/README/SPEC updated with the release.
 4. Row heights DONE — sparse Sheet metadata, bottom-edge resize/preview,
    worker-batched undo, shared variable-height grid geometry and XLSX ht
    round-trip. Auto-fit skipped; fractional exports quantize to whole pixels.
-4a. Cell borders — Style gains border fields (per-side or thin/box);
-    paint in the cell band (shared edges drawn once), toolbar/menu picker
-    (none/all/outline), xlsx <border>/<b> round-trip like num_fmt
-4b. Merge & Center — Sheet gets a merged-range set (anchor -> span);
-    anchor cell paints its value centered over the whole box, covered
-    cells stay in the map but don't render/take input; toolbar button
-    toggles merge on selection (Excel: keeps only top-left content —
-    confirm before dropping covered values); selection/click maps to
-    anchor; xlsx <mergeCell> round-trip; copy/paste of merged block
-    optional
+4a. Cell borders DONE — Copy `Option<BorderSet>` of four
+    `Option<BorderEdge>` sides (Thin/Medium/Thick + optional color),
+    visible-cell paint pass after the range frame, Borders dropdown
+    (All/Outside/Thick outside/Bottom/None) via a position-aware worker +
+    BigOp replay, xlsx borders/borderId round-trip. No border color picker
+    yet; shared edges don't resolve a winner.
+4b. Merge & Center DONE — `merges` anchor->Merged{w,h,saved} +
+    `covered` index on Sheet; merge stashes covered raws so unmerge/
+    undo restores them (Excel drops them permanently — ours doesn't).
+    Toolbar toggle next to Borders unmerges exact-selection merges,
+    confirm dialog counts hidden content otherwise. Covered cells skip
+    paint/input; a post-borders pass blanks the box, re-draws anchor
+    borders/centered text/selection. Click+typing map to the anchor.
+    Copy emits "" for covered cells (no merged-block paste); autofill
+    writes hidden cells normally. xlsx <mergeCell> round-trip via
+    merge_range + tolerant parse; CSV ignores. Edit::Merge one-step
+    undo. Max span MAX_MERGE_CELLS=100k; merges shift/grow/shrink/drop
+    on row/col ops.
 4c. Status-bar selection stats — Excel-style "Avg/Count/Sum" of the
     current selection, right-aligned in the status bar; recompute on
     selection or value change over cached Values (numbers+dates count

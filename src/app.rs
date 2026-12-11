@@ -3,7 +3,7 @@ use rustsheet::csv_io;
 use rustsheet::engine::Sheet;
 use rustsheet::find::{Search, next_hit};
 use rustsheet::formula::parse_formula;
-use rustsheet::model::{CellRef, Style, Value};
+use rustsheet::model::{BorderEdge, BorderSet, BorderWeight, CellRef, Style, Value};
 use rustsheet::sort::sort_range_cancel;
 use rustsheet::undo::UndoStack;
 use std::path::PathBuf;
@@ -481,6 +481,9 @@ pub struct SheetApp {
     dirty: bool,
     /// an action waiting for the user's save/discard/cancel answer
     confirm: Option<Confirm>,
+    /// a pending merge waiting for the "N cells' content will be
+    /// hidden" confirmation — (c0, c1, r0, r1, hidden_count)
+    merge_confirm: Option<(u32, u32, u32, u32, usize)>,
     /// help/about modal is open
     show_help: bool,
     /// last copy/cut payload — paste shifts formula refs when it
@@ -539,6 +542,8 @@ enum Confirm {
 enum BigOp {
     /// boxed restyle closure (bold/color/font/…)
     Style(Box<dyn Fn(&mut Style) + Send>),
+    /// a toolbar border op needs the range too, so it isn't a Style fn
+    Border(BorderOp),
     Decimals(bool),
     ClearFmt,
     Delete,
@@ -627,6 +632,7 @@ impl Default for SheetApp {
             rename_buf: String::new(),
             dirty: false,
             confirm: None,
+            merge_confirm: None,
             show_help: false,
             clip: None,
             fill_drag: None,
@@ -1106,6 +1112,60 @@ fn pad_widths(mut w: Vec<f32>) -> Vec<f32> {
     w
 }
 
+/// The Borders dropdown's choices — the Excel subset. Outside ops are
+/// position-dependent, so the worker computes each cell's edge set.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum BorderOp {
+    /// all four sides of every cell
+    All,
+    /// perimeter edges only, thin
+    Outside,
+    /// perimeter edges only, thick (Excel's "Thick Box Border")
+    ThickOutside,
+    /// bottom edge of every cell
+    Bottom,
+    /// remove borders only (other style fields untouched)
+    Clear,
+}
+
+/// The edge the menu ops write — no color picker for borders yet.
+fn border_edge(w: BorderWeight) -> BorderEdge {
+    BorderEdge {
+        weight: w,
+        color: None,
+    }
+}
+
+/// Merge the op into a cell's existing borders: side ops overwrite
+/// only their own sides (Excel semantics — "Bottom border" keeps an
+/// existing outline), `All`/`Clear` replace the whole set.
+fn apply_border(st: &mut Style, col: u32, row: u32, range: (u32, u32, u32, u32), op: BorderOp) {
+    let (c0, c1, r0, r1) = range;
+    match op {
+        BorderOp::All => st.borders = Some(BorderSet::all(border_edge(BorderWeight::Thin))),
+        BorderOp::Clear => st.borders = None,
+        BorderOp::Outside | BorderOp::ThickOutside => {
+            let w = if op == BorderOp::Outside {
+                BorderWeight::Thin
+            } else {
+                BorderWeight::Thick
+            };
+            let mut b = st.borders.unwrap_or_default();
+            let m = BorderSet::outside(col, row, c0, c1, r0, r1, border_edge(w));
+            b.left = m.left.or(b.left);
+            b.right = m.right.or(b.right);
+            b.top = m.top.or(b.top);
+            b.bottom = m.bottom.or(b.bottom);
+            st.borders = b.or_none();
+        }
+        BorderOp::Bottom => {
+            let mut b = st.borders.unwrap_or_default();
+            b.bottom = Some(border_edge(BorderWeight::Thin));
+            st.borders = b.or_none();
+        }
+    }
+}
+
 // `.0±` stepper — Excel's increase/decrease decimal buttons.
 fn decimal_button(ui: &mut egui::Ui, more: bool) -> egui::Response {
     let resp = ui.add_sized([26.0, 26.0], egui::Button::new(""));
@@ -1166,6 +1226,46 @@ fn align_button(
         };
         ui.painter()
             .line_segment([egui::pos2(x, y), egui::pos2(x + len, y)], stroke);
+    }
+    resp
+}
+
+/// Merge & Center toggle: a 2x2 cell box (faint separators) with two
+/// arrows collapsing inward — `active` highlights like the align
+/// buttons when the selection is exactly one merge.
+fn merge_button(ui: &mut egui::Ui, active: bool) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(22.0, 22.0), egui::Sense::click());
+    if active {
+        ui.painter()
+            .rect_filled(rect, 4.0, ui.visuals().widgets.active.bg_fill);
+    }
+    ui.painter().rect_stroke(
+        rect,
+        4.0,
+        if resp.hovered() {
+            ui.visuals().widgets.hovered.bg_stroke
+        } else {
+            ui.visuals().widgets.noninteractive.bg_stroke
+        },
+        egui::StrokeKind::Inside,
+    );
+    let inner = rect.shrink(5.0);
+    let faint = egui::Stroke::new(0.8, ui.visuals().text_color().linear_multiply(0.4));
+    ui.painter()
+        .rect_stroke(inner, 0.0, faint, egui::StrokeKind::Inside);
+    ui.painter().vline(inner.center().x, inner.y_range(), faint);
+    ui.painter().hline(inner.x_range(), inner.center().y, faint);
+    // two small arrowheads pointing into the box middle
+    let stroke = egui::Stroke::new(1.4, ui.visuals().text_color());
+    let c = inner.center();
+    for dir in [-1.0_f32, 1.0] {
+        let tip = egui::pos2(c.x + dir * 2.0, c.y);
+        ui.painter()
+            .line_segment([egui::pos2(c.x + dir * 6.0, c.y), tip], stroke);
+        ui.painter()
+            .line_segment([tip, egui::pos2(tip.x + dir * 2.4, tip.y - 2.0)], stroke);
+        ui.painter()
+            .line_segment([tip, egui::pos2(tip.x + dir * 2.4, tip.y + 2.0)], stroke);
     }
     resp
 }
@@ -1332,6 +1432,77 @@ fn clear_format_button(ui: &mut egui::Ui) -> egui::Response {
     ui.painter()
         .line_segment([inner.left_bottom(), inner.right_top()], stroke);
     resp
+}
+
+/// Borders dropdown: a 3×3 grid glyph plus chevron, opening a popup
+/// with the Excel-subset ops. Returns the picked op (clicks inside the
+/// popup close it, like egui's own menus).
+fn borders_button(ui: &mut egui::Ui) -> Option<BorderOp> {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(28.0, 22.0), egui::Sense::click());
+    ui.painter().rect_stroke(
+        rect,
+        4.0,
+        if resp.hovered() {
+            ui.visuals().widgets.hovered.bg_stroke
+        } else {
+            ui.visuals().widgets.noninteractive.bg_stroke
+        },
+        egui::StrokeKind::Inside,
+    );
+    let col = ui.visuals().text_color();
+    let stroke = egui::Stroke::new(1.0, col);
+    // grid glyph on the left half, chevron on the right
+    let g = egui::Rect::from_min_size(
+        rect.left_top() + egui::vec2(5.0, 6.0),
+        egui::vec2(12.0, 10.0),
+    );
+    ui.painter()
+        .rect_stroke(g, 0.0, stroke, egui::StrokeKind::Inside);
+    for i in 1..3 {
+        let x = g.left() + g.width() * i as f32 / 3.0;
+        let y = g.top() + g.height() * i as f32 / 3.0;
+        ui.painter()
+            .line_segment([egui::pos2(x, g.top()), egui::pos2(x, g.bottom())], stroke);
+        ui.painter()
+            .line_segment([egui::pos2(g.left(), y), egui::pos2(g.right(), y)], stroke);
+    }
+    let c = egui::pos2(rect.right() - 6.0, rect.center().y);
+    ui.painter().line_segment(
+        [c + egui::vec2(-2.5, -1.0), c + egui::vec2(0.0, 1.5)],
+        stroke,
+    );
+    ui.painter().line_segment(
+        [c + egui::vec2(2.5, -1.0), c + egui::vec2(0.0, 1.5)],
+        stroke,
+    );
+    let resp = resp.on_hover_text("Borders");
+    let popup_id = ui.id().with("borders_menu");
+    if resp.clicked() {
+        ui.memory_mut(|m| m.toggle_popup(popup_id));
+    }
+    let mut picked = None;
+    let _popup = egui::popup::popup_below_widget(
+        ui,
+        popup_id,
+        &resp,
+        egui::popup::PopupCloseBehavior::CloseOnClickOutside,
+        |ui| {
+            ui.set_min_width(140.0);
+            for (op, label) in [
+                (BorderOp::All, "All borders"),
+                (BorderOp::Outside, "Outside borders"),
+                (BorderOp::ThickOutside, "Thick outside border"),
+                (BorderOp::Bottom, "Bottom border"),
+                (BorderOp::Clear, "No borders"),
+            ] {
+                if ui.selectable_label(false, label).clicked() {
+                    picked = Some(op);
+                    ui.ctx().memory_mut(|m| m.close_popup());
+                }
+            }
+        },
+    );
+    picked
 }
 
 /// pt → egui logical px at 96 dpi — Excel's rendering baseline; egui's
@@ -2010,6 +2181,168 @@ impl SheetApp {
         );
     }
 
+    /// Borders menu op — restyle_sel can't take it because outside ops
+    /// need the cell's position inside the range, not just `&mut Style`.
+    fn borders_sel(&mut self, ctx: &egui::Context, op: BorderOp) {
+        if self.busy {
+            return;
+        }
+        if self.sel_cell_count() > HUGE_SEL {
+            self.pending_big = Some(BigOp::Border(op));
+            return;
+        }
+        self.borders_apply(ctx, self.sel_range(), op);
+    }
+
+    /// The border worker — `apply_border` merges per cell inside the
+    /// range; the whole range is one undo step.
+    fn borders_apply(&mut self, ctx: &egui::Context, range: (u32, u32, u32, u32), op: BorderOp) {
+        self.run_job(
+            ctx.clone(),
+            "Borders…",
+            move |mut sheet, mut undo, cancel| {
+                let (c0, c1, r0, r1) = range;
+                let mut changed = false;
+                let mut n = 0u64;
+                let mut cancelled = false;
+                undo.begin_batch();
+                'rows: for row in r0..=r1 {
+                    for col in c0..=c1 {
+                        n += 1;
+                        if n % 8192 == 0 && cancel.load(Ordering::Relaxed) {
+                            cancelled = true;
+                            break 'rows;
+                        }
+                        let cell = CellRef { col, row };
+                        let mut st = sheet.style(&cell).copied().unwrap_or_default();
+                        apply_border(&mut st, col, row, range, op);
+                        changed |= undo.record_style(&mut sheet, &cell, Some(st));
+                    }
+                }
+                undo.end_batch();
+                if cancelled {
+                    return JobDone::cancelled();
+                }
+                JobDone {
+                    sheet: Some(sheet),
+                    undo: Some(undo),
+                    status: "Borders applied".into(),
+                    file_path: None,
+                    dirty: changed.then_some(true),
+                    col_w: None,
+                    widths: None,
+                    book: None,
+                }
+            },
+        );
+    }
+
+    /// Merge & Center toggle: unmerge when the selection is exactly one
+    /// merge, otherwise merge the selection rect — with a confirmation
+    /// first when covered cells hold content (the dialog explains that
+    /// unmerge brings it back, which is better than Excel's hard drop).
+    /// Merges are a single record, not a cell loop, so there's no
+    /// HUGE_SEL gate — Sheet::merge's own MAX_MERGE_CELLS bound does it.
+    fn merge_sel(&mut self, ctx: &egui::Context) {
+        if self.busy {
+            return;
+        }
+        let (c0, c1, r0, r1) = self.sel_range();
+        // exact-match unmerge: anchor at the range corner with the
+        // same span
+        let anchor = CellRef { col: c0, row: r0 };
+        if let Some((w, h)) = self.sheet.merge_span(&anchor) {
+            if w == c1 - c0 + 1 && h == r1 - r0 + 1 {
+                self.unmerge_apply(ctx, anchor, w, h);
+                return;
+            }
+        }
+        if c0 == c1 && r0 == r1 {
+            self.status = "Select a range to merge".into();
+            return;
+        }
+        if range_cells(c0, c1, r0, r1) > rustsheet::model::MAX_MERGE_CELLS {
+            // the covered->anchor index is per-cell — absurd spans are
+            // refused here rather than gated by the HUGE_SEL modal
+            self.status = "Merge range is too large".into();
+            return;
+        }
+        // validate without mutating: any member already claimed by a
+        // merge (covered OR another anchor) is an overlap
+        let mut hidden = 0usize;
+        for row in r0..=r1 {
+            for col in c0..=c1 {
+                let cr = CellRef { col, row };
+                if self.sheet.is_covered(&cr) || self.sheet.merge_span(&cr).is_some() {
+                    self.status = "Can't merge: overlaps an existing merge".into();
+                    return;
+                }
+                if cr != anchor && !self.sheet.raw(&cr).is_empty() {
+                    hidden += 1;
+                }
+            }
+        }
+        // content warnings first — merge hides covered raws (unmerge
+        // or undo restores them, which is better than Excel's drop)
+        if hidden > 0 {
+            self.merge_confirm = Some((c0, c1, r0, r1, hidden));
+        } else {
+            self.merge_apply(ctx, (c0, c1, r0, r1));
+        }
+    }
+
+    /// The merge worker — one Edit::Merge, no batch needed.
+    fn merge_apply(&mut self, ctx: &egui::Context, range: (u32, u32, u32, u32)) {
+        self.run_job(
+            ctx.clone(),
+            "Merging…",
+            move |mut sheet, mut undo, _cancel| {
+                let (c0, c1, r0, r1) = range;
+                let anchor = CellRef { col: c0, row: r0 };
+                let ok = undo.record_merge(&mut sheet, anchor, c1 - c0 + 1, r1 - r0 + 1);
+                JobDone {
+                    sheet: Some(sheet),
+                    undo: Some(undo),
+                    status: if ok {
+                        "Cells merged".into()
+                    } else {
+                        "Merge failed".into()
+                    },
+                    file_path: None,
+                    dirty: ok.then_some(true),
+                    col_w: None,
+                    widths: None,
+                    book: None,
+                }
+            },
+        );
+    }
+
+    /// The unmerge worker — symmetric to merge_apply.
+    fn unmerge_apply(&mut self, ctx: &egui::Context, anchor: CellRef, w: u32, h: u32) {
+        self.run_job(
+            ctx.clone(),
+            "Unmerging…",
+            move |mut sheet, mut undo, _cancel| {
+                let ok = undo.record_unmerge(&mut sheet, anchor, w, h);
+                JobDone {
+                    sheet: Some(sheet),
+                    undo: Some(undo),
+                    status: if ok {
+                        "Cells unmerged".into()
+                    } else {
+                        "Unmerge failed".into()
+                    },
+                    file_path: None,
+                    dirty: ok.then_some(true),
+                    col_w: None,
+                    widths: None,
+                    book: None,
+                }
+            },
+        );
+    }
+
     /// Clear-format button — same shape as restyle_sel with a None style.
     fn clear_fmt(&mut self, ctx: &egui::Context) {
         if self.busy {
@@ -2229,6 +2562,13 @@ impl SheetApp {
     }
 
     fn start_edit(&mut self, initial: Option<String>) {
+        // covered cells aren't editable — typing/F2 goes to the anchor
+        // (select() normally routes here already; keyboard paths can
+        // still land on covered cells)
+        if self.sheet.is_covered(&self.selected) {
+            let a = self.sheet.merged_anchor(&self.selected);
+            self.select(a.col, a.row);
+        }
         self.edit_buf = match initial {
             Some(s) => s,
             None => self.sheet.raw(&self.selected).to_string(),
@@ -2237,11 +2577,24 @@ impl SheetApp {
     }
 
     fn select(&mut self, col: u32, row: u32) {
-        self.selected = CellRef {
+        let hit = CellRef {
             col: col.min(VISIBLE_COLS - 1),
             row: row.min(VISIBLE_ROWS - 1),
         };
-        self.sel_anchor = self.selected;
+        // landing on a merged area selects the merge: active cell at
+        // the anchor, the range spans the merge (Excel's behavior —
+        // Enter then moves past the far corner)
+        let anchor = self.sheet.merged_anchor(&hit);
+        if let Some((w, h)) = self.sheet.merge_span(&anchor) {
+            self.selected = anchor;
+            self.sel_anchor = CellRef {
+                col: (anchor.col + w - 1).min(VISIBLE_COLS - 1),
+                row: (anchor.row + h - 1).min(VISIBLE_ROWS - 1),
+            };
+        } else {
+            self.selected = hit;
+            self.sel_anchor = hit;
+        }
         self.bar_buf = self.sheet.raw(&self.selected).to_string();
     }
 
@@ -2281,7 +2634,16 @@ impl SheetApp {
         (r0..=r1)
             .map(|row| {
                 (c0..=c1)
-                    .map(|col| self.sheet.raw(&CellRef { col, row }).to_string())
+                    .map(|col| {
+                        let cr = CellRef { col, row };
+                        // covered cells have no content of their own —
+                        // the merge shows the anchor's value instead
+                        if self.sheet.is_covered(&cr) {
+                            String::new()
+                        } else {
+                            self.sheet.raw(&cr).to_string()
+                        }
+                    })
                     .collect::<Vec<_>>()
                     .join("\t")
             })
@@ -2426,6 +2788,7 @@ impl SheetApp {
         }
         match op {
             BigOp::Style(f) => self.restyle_apply(ctx, self.sel_range(), f),
+            BigOp::Border(op) => self.borders_apply(ctx, self.sel_range(), op),
             BigOp::Decimals(more) => self.decimals_apply(ctx, self.sel_range(), more),
             BigOp::ClearFmt => self.clear_fmt_apply(ctx, self.sel_range()),
             BigOp::Delete => self.delete_apply(ctx, self.sel_range()),
@@ -3202,6 +3565,24 @@ impl eframe::App for SheetApp {
                         self.restyle_sel(ctx, move |s| {
                             s.align = if s.align == Some(a) { None } else { Some(a) }
                         });
+                    }
+                }
+                if let Some(op) = borders_button(ui) {
+                    self.borders_sel(ctx, op);
+                }
+                {
+                    // the button lights up only when the selection IS
+                    // one merge — clicking then unmerges
+                    let (mc0, mc1, mr0, mr1) = self.sel_range();
+                    let merged_here = self
+                        .sheet
+                        .merge_span(&CellRef { col: mc0, row: mr0 })
+                        .is_some_and(|(w, h)| w == mc1 - mc0 + 1 && h == mr1 - mr0 + 1);
+                    if merge_button(ui, merged_here)
+                        .on_hover_text("Merge & Center")
+                        .clicked()
+                    {
+                        self.merge_sel(ctx);
                     }
                 }
                 // number-format combo — presets plus a free-text code
@@ -4054,7 +4435,14 @@ impl eframe::App for SheetApp {
                         egui::vec2(col_x[c + 1] - col_x[c], rows.height(row)),
                     );
                     let cr = CellRef { col, row };
+                    // merge members skip the per-cell path entirely:
+                    // covered cells draw nothing (their raws live in
+                    // the merge stash) and anchors paint as one box in
+                    // the merge pass below — text, fill, selection
                     let is_sel = cr == self.selected;
+                    if self.sheet.is_covered(&cr) || self.sheet.merge_span(&cr).is_some() {
+                        continue;
+                    }
 
                     if is_sel && self.editing {
                         let er = ui.put(
@@ -4248,6 +4636,221 @@ impl eframe::App for SheetApp {
                         egui::Stroke::new(1.5, egui::Color32::from_rgb(33, 115, 70)),
                         egui::StrokeKind::Inside,
                     );
+                }
+            }
+
+            // cell borders — a dedicated pass AFTER grid lines and the
+            // range frame so styled edges win over both. Each styled
+            // edge strokes the cell boundary it owns; on shared edges
+            // the later cell simply overdraws (Excel resolves a winner
+            // — v1 doesn't need that).
+            for row in first_row..last_row {
+                for col in first_col..last_col.min(VISIBLE_COLS) {
+                    let cr = CellRef { col, row };
+                    let Some(b) = self.sheet.style(&cr).and_then(|s| s.borders) else {
+                        continue;
+                    };
+                    let c = col as usize;
+                    let x0 = to_screen(col_x[c], 0.0).x;
+                    let x1 = to_screen(col_x[c + 1], 0.0).x;
+                    let y0 = to_screen(0.0, HEADER_H + rows.top(row)).y;
+                    let y1 = to_screen(0.0, HEADER_H + rows.top(row + 1)).y;
+                    let edge = |e: Option<BorderEdge>| {
+                        e.map(|e| {
+                            // None color = near-black default; weights
+                            // map to Excel's ~1/2/3px look
+                            egui::Stroke::new(
+                                match e.weight {
+                                    BorderWeight::Thin => 1.0,
+                                    BorderWeight::Medium => 2.0,
+                                    BorderWeight::Thick => 3.0,
+                                },
+                                e.color
+                                    .map(|c| egui::Color32::from_rgb(c[0], c[1], c[2]))
+                                    .unwrap_or(egui::Color32::from_rgb(35, 35, 35)),
+                            )
+                        })
+                    };
+                    if let Some(s) = edge(b.top) {
+                        cell_p.line_segment([egui::pos2(x0, y0), egui::pos2(x1, y0)], s);
+                    }
+                    if let Some(s) = edge(b.bottom) {
+                        cell_p.line_segment([egui::pos2(x0, y1), egui::pos2(x1, y1)], s);
+                    }
+                    if let Some(s) = edge(b.left) {
+                        cell_p.line_segment([egui::pos2(x0, y0), egui::pos2(x0, y1)], s);
+                    }
+                    if let Some(s) = edge(b.right) {
+                        cell_p.line_segment([egui::pos2(x1, y0), egui::pos2(x1, y1)], s);
+                    }
+                }
+            }
+
+            // merged ranges — drawn LAST so the box blank-out erases
+            // interior grid lines, covered cells' borders and any
+            // selection-frame edge crossing the merge. The anchor's
+            // style then re-draws on the box perimeter. A frame edge
+            // that lands mid-merge gets covered — cosmetic, accepted.
+            // Collected first: the loop below mutates self (commit /
+            // select / edit_buf) and can't hold a sheet borrow.
+            let merges: Vec<(CellRef, u32, u32)> = self
+                .sheet
+                .iter_merges()
+                .map(|(a, w, h)| (*a, w, h))
+                .collect();
+            for (a, mw, mh) in &merges {
+                // only draws intersecting the visible window — merges
+                // can start off-screen
+                if a.row >= last_row
+                    || a.row + mh <= first_row
+                    || a.col >= last_col.min(VISIBLE_COLS)
+                    || a.col + mw <= first_col
+                {
+                    continue;
+                }
+                let ac = a.col as usize;
+                let bc = ((a.col + mw) as usize).min(ncols);
+                if ac >= ncols {
+                    continue;
+                }
+                let mrect = egui::Rect::from_min_max(
+                    to_screen(col_x[ac], HEADER_H + rows.top(a.row)),
+                    to_screen(col_x[bc], HEADER_H + rows.top(a.row + mh)),
+                );
+                let style = self.sheet.style(a);
+                let bg = style
+                    .and_then(|s| s.fill_color)
+                    .map(|f| egui::Color32::from_rgb(f[0], f[1], f[2]))
+                    .unwrap_or(egui::Color32::WHITE);
+                cell_p.rect_filled(mrect, 0.0, bg);
+                // tint the whole box when any of it is selected
+                let (sc0, sc1, sr0, sr1) = self.sel_range();
+                if a.col <= sc1 && a.col + mw - 1 >= sc0 && a.row <= sr1 && a.row + mh - 1 >= sr0 {
+                    cell_p.rect_filled(
+                        mrect,
+                        0.0,
+                        egui::Color32::from_rgb(33, 115, 70).linear_multiply(0.12),
+                    );
+                }
+                // the anchor's borders wrap the whole merge box
+                if let Some(b) = style.and_then(|s| s.borders) {
+                    let stroke = |e: Option<BorderEdge>| {
+                        e.map(|e| {
+                            egui::Stroke::new(
+                                match e.weight {
+                                    BorderWeight::Thin => 1.0,
+                                    BorderWeight::Medium => 2.0,
+                                    BorderWeight::Thick => 3.0,
+                                },
+                                e.color
+                                    .map(|c| egui::Color32::from_rgb(c[0], c[1], c[2]))
+                                    .unwrap_or(egui::Color32::from_rgb(35, 35, 35)),
+                            )
+                        })
+                    };
+                    if let Some(s) = stroke(b.top) {
+                        cell_p.line_segment([mrect.left_top(), mrect.right_top()], s);
+                    }
+                    if let Some(s) = stroke(b.bottom) {
+                        cell_p.line_segment([mrect.left_bottom(), mrect.right_bottom()], s);
+                    }
+                    if let Some(s) = stroke(b.left) {
+                        cell_p.line_segment([mrect.left_top(), mrect.left_bottom()], s);
+                    }
+                    if let Some(s) = stroke(b.right) {
+                        cell_p.line_segment([mrect.right_top(), mrect.right_bottom()], s);
+                    }
+                }
+                // active-cell frame + fill handle on the box
+                if self.selected == *a {
+                    cell_p.rect_stroke(
+                        mrect,
+                        0.0,
+                        egui::Stroke::new(2.0, egui::Color32::from_rgb(33, 115, 70)),
+                        egui::StrokeKind::Inside,
+                    );
+                    let hsq = egui::Rect::from_center_size(
+                        mrect.right_bottom() - egui::vec2(2.0, 2.0),
+                        egui::vec2(7.0, 7.0),
+                    );
+                    cell_p.rect_filled(hsq, 0.0, egui::Color32::from_rgb(33, 115, 70));
+                    cell_p.rect_stroke(
+                        hsq,
+                        0.0,
+                        egui::Stroke::new(1.0, egui::Color32::WHITE),
+                        egui::StrokeKind::Inside,
+                    );
+                }
+                if self.selected == *a && self.editing {
+                    // the in-cell editor spans the whole merge
+                    let er = ui.put(
+                        mrect,
+                        egui::TextEdit::singleline(&mut self.edit_buf)
+                            .font(egui::FontId::proportional(CELL_PT * PT2PX))
+                            .desired_width(mrect.width()),
+                    );
+                    er.request_focus();
+                    if er.has_focus() && ui.input(|i| i.key_pressed(egui::Key::F4)) {
+                        f4_cycle(&mut self.edit_buf, er.id, ui.ctx());
+                    }
+                    if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        self.commit(ctx);
+                        self.select(a.col, a.row + mh);
+                    } else if ui.input(|i| i.key_pressed(egui::Key::Tab)) {
+                        self.commit(ctx);
+                        self.select(a.col + mw, a.row);
+                    } else if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                        self.editing = false;
+                    }
+                } else {
+                    // Merge & Center: the anchor's value centers over
+                    // the box regardless of the stored align style
+                    let val = self.sheet.value(a);
+                    if !matches!(val, Value::Empty) {
+                        let (text, color) = match val {
+                            Value::Error(e) => (e.clone(), egui::Color32::from_rgb(220, 60, 60)),
+                            _ => (val.display_fmt(style), ui.visuals().text_color()),
+                        };
+                        let color = style
+                            .and_then(|s| s.text_color)
+                            .map(|c| egui::Color32::from_rgb(c[0], c[1], c[2]))
+                            .unwrap_or(color);
+                        let (font, faux_bold, faux_ital) = self.cell_font(style);
+                        let clipped = cell_p.with_clip_rect(mrect.shrink(2.0));
+                        let pos = mrect.center();
+                        if faux_ital {
+                            let galley = ui.ctx().fonts(|f| {
+                                f.layout_job(egui::text::LayoutJob::single_section(
+                                    text.clone(),
+                                    egui::text::TextFormat {
+                                        italics: true,
+                                        font_id: font.clone(),
+                                        color,
+                                        ..Default::default()
+                                    },
+                                ))
+                            });
+                            let grect = egui::Align2::CENTER_CENTER.anchor_size(pos, galley.size());
+                            clipped.add(egui::Shape::galley(grect.min, galley, color));
+                        } else {
+                            clipped.text(
+                                pos,
+                                egui::Align2::CENTER_CENTER,
+                                &text,
+                                font.clone(),
+                                color,
+                            );
+                        }
+                        if faux_bold {
+                            clipped.text(
+                                pos + egui::vec2(1.0, 0.0),
+                                egui::Align2::CENTER_CENTER,
+                                text,
+                                font,
+                                color,
+                            );
+                        }
+                    }
                 }
             }
 
@@ -4575,17 +5178,14 @@ impl eframe::App for SheetApp {
                     ui.add_space(8.0);
                     ui.label(egui::RichText::new("Recent changes").strong());
                     for line in [
-                        "Big operations no longer freeze the app:",
-                        "styling/deleting/filling/pasting/sorting",
-                        "runs on a worker with a Cancel button,",
-                        "and >1M-cell ranges ask first (apply to",
-                        "used range only / continue / cancel)",
-                        "Undo of a huge restyle is now as fast",
-                        "as the apply — style-only edits skip",
-                        "the raw re-parse, and undo records",
-                        "share cell text instead of copying it",
-                        "Smaller UI font (Excel-like ~9pt),",
-                        "shorter default rows (20px = Excel's 15pt)",
+                        "Cell borders: Borders dropdown with All,",
+                        "Outside, Thick outside, Bottom and None;",
+                        "thin/medium/thick edges round-trip via .xlsx",
+                        "Merge & Center: merge a selection into one",
+                        "centered cell; covered content is stashed,",
+                        "not lost — unmerge or undo restores it.",
+                        "Merges shift and resize on row/col edits",
+                        "and round-trip through .xlsx mergeCell",
                     ] {
                         ui.label(format!("• {line}"));
                     }
@@ -5040,5 +5640,56 @@ mod big_sel_tests {
         app.sel_anchor = CellRef { col: 10, row: 10 };
         app.selected = CellRef { col: 20, row: 20 };
         assert_eq!(app.used_sel_range(), None);
+    }
+
+    #[test]
+    fn apply_border_merges_per_side_and_honors_perimeter() {
+        let e = |w| BorderEdge {
+            weight: w,
+            color: None,
+        };
+        let rng = (1, 3, 1, 3); // B2:D4
+        let mut st = Style::default();
+        st.bold = true;
+        // All borders on an interior cell writes every side thin
+        apply_border(&mut st, 2, 2, rng, BorderOp::All);
+        let b = st.borders.unwrap();
+        for side in [b.left, b.right, b.top, b.bottom] {
+            assert_eq!(side, Some(e(BorderWeight::Thin)));
+        }
+        // Outside on a corner writes only its perimeter sides and merges
+        let mut st = Style::default();
+        apply_border(&mut st, 1, 1, rng, BorderOp::Outside);
+        let b = st.borders.unwrap();
+        assert_eq!(b.left, Some(e(BorderWeight::Thin)));
+        assert_eq!(b.top, Some(e(BorderWeight::Thin)));
+        assert_eq!(b.right, None);
+        assert_eq!(b.bottom, None);
+        // ThickOutside on the far corner adds thick sides, keeps the
+        // thin ones already set — side ops merge, not replace
+        apply_border(&mut st, 3, 3, rng, BorderOp::ThickOutside);
+        let b = st.borders.unwrap();
+        assert_eq!(b.left, Some(e(BorderWeight::Thin)));
+        assert_eq!(b.top, Some(e(BorderWeight::Thin)));
+        assert_eq!(b.right, Some(e(BorderWeight::Thick)));
+        assert_eq!(b.bottom, Some(e(BorderWeight::Thick)));
+        // ThickOutside on an interior cell adds nothing, set stays Some
+        apply_border(&mut st, 2, 2, rng, BorderOp::ThickOutside);
+        assert_eq!(st.borders.unwrap(), b);
+        // Bottom merges a thin bottom without touching the sides
+        let mut st = Style::default();
+        apply_border(&mut st, 2, 2, rng, BorderOp::Bottom);
+        let b2 = st.borders.unwrap();
+        assert_eq!(b2.bottom, Some(e(BorderWeight::Thin)));
+        assert_eq!(b2.left, None);
+        // Clear drops only the borders field
+        let mut st = Style {
+            bold: true,
+            ..Default::default()
+        };
+        apply_border(&mut st, 2, 2, rng, BorderOp::All);
+        apply_border(&mut st, 2, 2, rng, BorderOp::Clear);
+        assert_eq!(st.borders, None);
+        assert!(st.bold);
     }
 }

@@ -8,6 +8,11 @@ pub const COL_W_PX: f32 = 90.0;
 pub const ROW_H_PX: f32 = 20.0;
 pub const MAX_ROW_H_PX: f32 = 546.0;
 
+/// Largest merge span we accept — the covered->anchor index costs one
+/// entry per covered cell, so absurd selections are rejected instead
+/// of flooding it. 100k cells ≈ Excel's own "too big" territory.
+pub const MAX_MERGE_CELLS: u64 = 100_000;
+
 /// A1-style cell reference. col/row are 0-based.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct CellRef {
@@ -160,6 +165,81 @@ pub struct Style {
     pub align: Option<HAlign>,
     /// number format; None = General
     pub num_fmt: Option<NumFmt>,
+    /// per-side cell borders; None = no borders at all
+    pub borders: Option<BorderSet>,
+}
+
+/// Stroke weight of one border edge — the Excel thin/medium/thick
+/// subset. Line styles (dashed, double, …) are read as Thin.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BorderWeight {
+    Thin,
+    Medium,
+    Thick,
+}
+
+/// One painted cell edge. `color: None` = default near-black.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BorderEdge {
+    pub weight: BorderWeight,
+    pub color: Option<[u8; 3]>,
+}
+
+/// The four cell sides. Each is `Option` because partial borders are
+/// the common case (outside-only, bottom-only). An all-None set must
+/// be stored as `Style.borders: None` — see `or_none`.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct BorderSet {
+    pub left: Option<BorderEdge>,
+    pub right: Option<BorderEdge>,
+    pub top: Option<BorderEdge>,
+    pub bottom: Option<BorderEdge>,
+}
+
+impl BorderSet {
+    /// Same edge on all four sides (Excel's "All borders").
+    pub fn all(edge: BorderEdge) -> Self {
+        BorderSet {
+            left: Some(edge),
+            right: Some(edge),
+            top: Some(edge),
+            bottom: Some(edge),
+        }
+    }
+
+    /// Only the sides of `cell` that lie on the range's perimeter —
+    /// Excel's outside-borders mask computed per cell.
+    pub fn outside(
+        col: u32,
+        row: u32,
+        c0: u32,
+        c1: u32,
+        r0: u32,
+        r1: u32,
+        edge: BorderEdge,
+    ) -> Self {
+        let e = |on| if on { Some(edge) } else { None };
+        BorderSet {
+            left: e(col == c0),
+            right: e(col == c1),
+            top: e(row == r0),
+            bottom: e(row == r1),
+        }
+    }
+
+    /// Keeps `borders` canonical: an empty set is stored as None so
+    /// `Style::default()` stays the only "unstyled" shape.
+    pub fn or_none(self) -> Option<BorderSet> {
+        if self.left.is_some()
+            || self.right.is_some()
+            || self.top.is_some()
+            || self.bottom.is_some()
+        {
+            Some(self)
+        } else {
+            None
+        }
+    }
 }
 
 /// System font candidates: (family, regular, italic, bold, bold-italic)
@@ -286,6 +366,7 @@ impl Default for Style {
             fill_color: None,
             align: None,
             num_fmt: None,
+            borders: None,
         }
     }
 }

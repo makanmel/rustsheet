@@ -159,6 +159,60 @@ fn style_only_undo_never_touches_raws() {
 }
 
 #[test]
+fn border_style_round_trips_through_undo_records() {
+    use rustsheet::model::{BorderEdge, BorderSet, BorderWeight, Style};
+    let mut sheet = Sheet::new();
+    let mut undo = UndoStack::new();
+    let boxed = Style {
+        borders: Some(BorderSet {
+            left: Some(BorderEdge {
+                weight: BorderWeight::Thick,
+                color: Some([200, 0, 0]),
+            }),
+            bottom: Some(BorderEdge {
+                weight: BorderWeight::Thin,
+                color: None,
+            }),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    // one batched border op over two cells = one undo step
+    undo.begin_batch();
+    for cell in [r("A1"), r("B2")] {
+        undo.record_style(&mut sheet, &cell, Some(boxed));
+    }
+    undo.end_batch();
+    assert_eq!(sheet.style(&r("A1")).copied(), Some(boxed));
+    assert_eq!(sheet.style(&r("B2")).copied(), Some(boxed));
+
+    assert!(undo.undo(&mut sheet, &mut []));
+    assert_eq!(sheet.style(&r("A1")), None);
+    assert_eq!(sheet.style(&r("B2")), None);
+    // styled-but-empty cells are removed again on undo
+    assert!(sheet.cell(&r("A1")).is_none());
+
+    assert!(undo.redo(&mut sheet, &mut []));
+    let b = sheet.style(&r("B2")).and_then(|s| s.borders).unwrap();
+    assert_eq!(
+        b.left,
+        Some(BorderEdge {
+            weight: BorderWeight::Thick,
+            color: Some([200, 0, 0])
+        })
+    );
+    assert_eq!(
+        b.bottom,
+        Some(BorderEdge {
+            weight: BorderWeight::Thin,
+            color: None
+        })
+    );
+    assert_eq!(b.top, None);
+    assert_eq!(b.right, None);
+}
+
+#[test]
 fn undo_cancel_aborts_and_keeps_the_stack_consistent() {
     use std::sync::atomic::AtomicBool;
     let mut sheet = Sheet::new();
@@ -186,4 +240,38 @@ fn undo_cancel_aborts_and_keeps_the_stack_consistent() {
     let cancel = AtomicBool::new(false);
     assert!(undo.redo_cancel(&mut sheet, &mut [], &cancel));
     assert_eq!(sheet.raw(&CellRef { col: 0, row: 3 }), "v3");
+}
+
+#[test]
+fn merge_unmerge_undo_restores_merge_and_dropped_raws() {
+    let mut sh = Sheet::new();
+    let mut undo = UndoStack::new();
+    sh.set_raw(&r("A1"), "head");
+    sh.set_raw(&r("B1"), "hidden");
+    sh.set_raw(&r("C1"), "keep");
+
+    assert!(undo.record_merge(&mut sh, r("A1"), 2, 1));
+    assert_eq!(sh.raw(&r("B1")), "");
+    assert_eq!(sh.iter_merges().count(), 1);
+
+    // one undo step: merge gone AND the stashed raw is back
+    assert!(undo.undo(&mut sh, &mut []));
+    assert_eq!(sh.iter_merges().count(), 0);
+    assert_eq!(sh.raw(&r("B1")), "hidden");
+    assert!(!sh.is_covered(&r("B1")));
+
+    // redo re-merges and re-stashes
+    assert!(undo.redo(&mut sh, &mut []));
+    assert_eq!(sh.iter_merges().count(), 1);
+    assert_eq!(sh.raw(&r("B1")), "");
+    assert!(sh.is_covered(&r("B1")));
+
+    // unmerge records the reverse direction
+    assert!(undo.record_unmerge(&mut sh, r("A1"), 2, 1));
+    assert_eq!(sh.raw(&r("B1")), "hidden");
+    assert!(undo.undo(&mut sh, &mut [])); // undo of unmerge = re-merge
+    assert_eq!(sh.raw(&r("B1")), "");
+    assert!(undo.redo(&mut sh, &mut [])); // redo = unmerge again
+    assert_eq!(sh.raw(&r("B1")), "hidden");
+    assert_eq!(sh.iter_merges().count(), 0);
 }

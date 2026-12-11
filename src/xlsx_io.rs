@@ -5,7 +5,7 @@
 //! shared formulas via ref-shifting — and styles from the raw XML.
 
 use crate::engine::{Sheet, literal_value};
-use crate::model::{CellRef, HAlign, NumFmt, Style, Value};
+use crate::model::{BorderEdge, BorderSet, BorderWeight, CellRef, HAlign, NumFmt, Style, Value};
 use std::path::Path;
 
 fn xlsx_format(style: &Style) -> rust_xlsxwriter::Format {
@@ -41,6 +41,34 @@ fn xlsx_format(style: &Style) -> rust_xlsxwriter::Format {
     }
     if let Some(nf) = style.num_fmt {
         f = f.set_num_format(nf.xlsx_code());
+    }
+    if let Some(b) = style.borders {
+        let weight = |w| match w {
+            BorderWeight::Thin => rust_xlsxwriter::FormatBorder::Thin,
+            BorderWeight::Medium => rust_xlsxwriter::FormatBorder::Medium,
+            BorderWeight::Thick => rust_xlsxwriter::FormatBorder::Thick,
+        };
+        let rgb = |c: [u8; 3]| {
+            rust_xlsxwriter::Color::RGB(((c[0] as u32) << 16) | ((c[1] as u32) << 8) | c[2] as u32)
+        };
+        // xlsx borders are per-side — None color falls back to black,
+        // matching the painter's near-black default
+        if let Some(e) = b.left {
+            f = f.set_border_left(weight(e.weight));
+            f = f.set_border_left_color(rgb(e.color.unwrap_or([0, 0, 0])));
+        }
+        if let Some(e) = b.right {
+            f = f.set_border_right(weight(e.weight));
+            f = f.set_border_right_color(rgb(e.color.unwrap_or([0, 0, 0])));
+        }
+        if let Some(e) = b.top {
+            f = f.set_border_top(weight(e.weight));
+            f = f.set_border_top_color(rgb(e.color.unwrap_or([0, 0, 0])));
+        }
+        if let Some(e) = b.bottom {
+            f = f.set_border_bottom(weight(e.weight));
+            f = f.set_border_bottom_color(rgb(e.color.unwrap_or([0, 0, 0])));
+        }
     }
     f
 }
@@ -93,6 +121,21 @@ fn write_sheet(
         ws.set_row_height(row, height as f64 * 0.75).map_err(err)?;
     }
     let date_fmt = rust_xlsxwriter::Format::new().set_num_format("yyyy-mm-dd");
+    // merges first: merge_range writes styled blanks across the whole
+    // box (matching Excel's own output), then the cell loop below
+    // overwrites the anchor with its real content + format
+    for (a, w, h) in sheet.iter_merges() {
+        let fmt = sheet.style(a).map(xlsx_format).unwrap_or_default();
+        ws.merge_range(
+            a.row,
+            a.col as u16,
+            a.row + h - 1,
+            (a.col + w - 1) as u16,
+            "",
+            &fmt,
+        )
+        .map_err(err)?;
+    }
     for (r, cell) in sheet.iter_cells() {
         let row = r.row;
         let col = r.col as u16;
@@ -303,6 +346,9 @@ fn load_sheet_part(
         ctype: String,
     }
     let mut pending: Vec<Pending> = Vec::new();
+    // <mergeCell ref="A1:C3"> rects collected during the cell scan —
+    // applied after load so covered raws stash like a live merge
+    let mut merges: Vec<(u32, u32, u32, u32)> = Vec::new();
     // shared-formula masters: si -> (pos, formula text)
     let mut masters: std::collections::HashMap<usize, (CellRef, String)> =
         std::collections::HashMap::new();
@@ -461,10 +507,15 @@ fn load_sheet_part(
                 Ok(quick_xml::events::Event::Empty(e)) => {
                     // self-closing <c r="A1" s="3"/> — write_blank output:
                     // a styled-but-empty cell, no children to wait for
-                    if e.local_name().as_ref() == "c" {
-                        pending.push(pending_attrs(&e));
-                    } else if e.local_name().as_ref() == "row" {
-                        read_row_height(&e, &mut sheet);
+                    match e.local_name().as_ref() {
+                        "c" => pending.push(pending_attrs(&e)),
+                        "row" => read_row_height(&e, &mut sheet),
+                        "mergeCell" => {
+                            if let Some(rect) = merge_ref_of(&e) {
+                                merges.push(rect);
+                            }
+                        }
+                        _ => {}
                     }
                 }
                 Ok(quick_xml::events::Event::Eof) => break,
@@ -506,6 +557,12 @@ fn load_sheet_part(
         }
     }
     sheet.finish_bulk();
+    // merges last — covered raws found in the file stash inside the
+    // merge (hidden like Excel, but unmerge restores them). Excel's
+    // loader tolerates overlaps/invalid rects; we skip them too.
+    for (c0, c1, r0, r1) in merges {
+        let _ = sheet.merge(c0, c1, r0, r1);
+    }
     Ok((sheet, col_widths))
 }
 
@@ -591,6 +648,7 @@ fn parse_styles(xml: &str) -> (Vec<Style>, Vec<bool>) {
     }
     let mut fonts: Vec<Font> = Vec::new();
     let mut fills: Vec<Fill> = Vec::new();
+    let mut borders: Vec<BorderSet> = Vec::new();
     let mut styles: Vec<Style> = Vec::new();
     let mut date_flags: Vec<bool> = Vec::new();
     let mut numfmts: std::collections::HashMap<u32, String> = std::collections::HashMap::new();
@@ -601,14 +659,21 @@ fn parse_styles(xml: &str) -> (Vec<Style>, Vec<bool>) {
         None,
         Fonts,
         Fills,
+        Borders,
         Xfs,
     }
     let mut sec = Sec::None;
     let mut cur_font = Font::default();
     let mut cur_fill = Fill::default();
+    let mut cur_border = BorderSet::default();
+    // (side, edge under construction): a Start tag carries the style,
+    // a child <color/> fills it in before End commits to cur_border
+    let mut edge_side: u8 = 0;
+    let mut edge_val: Option<BorderEdge> = None;
     let mut cur_style = Style::default();
     let mut font_id = 0usize;
     let mut fill_id = 0usize;
+    let mut border_id = 0usize;
     let mut num_fmt_id = 0u32;
     let mut in_pattern = false;
     let rgb = |v: &str| -> Option<[u8; 3]> {
@@ -630,21 +695,40 @@ fn parse_styles(xml: &str) -> (Vec<Style>, Vec<bool>) {
             Ok(quick_xml::events::Event::Start(e)) => match e.local_name().as_ref() {
                 "fonts" => sec = Sec::Fonts,
                 "fills" => sec = Sec::Fills,
+                "borders" => sec = Sec::Borders,
                 "cellXfs" => sec = Sec::Xfs,
                 "font" if matches!(sec, Sec::Fonts) => cur_font = Font::default(),
                 "fill" if matches!(sec, Sec::Fills) => {
                     cur_fill = Fill::default();
                     in_pattern = false;
                 }
+                "border" if matches!(sec, Sec::Borders) => cur_border = BorderSet::default(),
+                side @ ("left" | "right" | "top" | "bottom") if matches!(sec, Sec::Borders) => {
+                    edge_side = match side {
+                        "left" => 0,
+                        "right" => 1,
+                        "top" => 2,
+                        _ => 3,
+                    };
+                    let mut style = String::new();
+                    for a in e.attributes().flatten() {
+                        if a.key.local_name().as_ref() == "style" {
+                            style = attr_str(&a);
+                        }
+                    }
+                    edge_val = border_edge(&style);
+                }
                 "xf" if matches!(sec, Sec::Xfs) => {
                     cur_style = Style::default();
                     font_id = 0;
                     fill_id = 0;
+                    border_id = 0;
                     num_fmt_id = 0;
                     for a in e.attributes().flatten() {
                         match a.key.local_name().as_ref() {
                             "fontId" => font_id = attr_str(&a).parse().unwrap_or(0),
                             "fillId" => fill_id = attr_str(&a).parse().unwrap_or(0),
+                            "borderId" => border_id = attr_str(&a).parse().unwrap_or(0),
                             "numFmtId" => num_fmt_id = attr_str(&a).parse().unwrap_or(0),
                             _ => {}
                         }
@@ -686,11 +770,12 @@ fn parse_styles(xml: &str) -> (Vec<Style>, Vec<bool>) {
                 // self-closing <xf/> — no alignment child; resolve directly
                 "xf" if matches!(sec, Sec::Xfs) => {
                     let mut st = Style::default();
-                    let (mut fi, mut li, mut nf) = (0usize, 0usize, 0u32);
+                    let (mut fi, mut li, mut bi, mut nf) = (0usize, 0usize, 0usize, 0u32);
                     for a in e.attributes().flatten() {
                         match a.key.local_name().as_ref() {
                             "fontId" => fi = attr_str(&a).parse().unwrap_or(0),
                             "fillId" => li = attr_str(&a).parse().unwrap_or(0),
+                            "borderId" => bi = attr_str(&a).parse().unwrap_or(0),
                             "numFmtId" => nf = attr_str(&a).parse().unwrap_or(0),
                             _ => {}
                         }
@@ -702,8 +787,36 @@ fn parse_styles(xml: &str) -> (Vec<Style>, Vec<bool>) {
                     st.text_color = fonts.get(fi).and_then(|f| f.rgb);
                     st.fill_color = fills.get(li).and_then(|f| f.rgb);
                     st.num_fmt = num_fmt_of(nf, &numfmts);
+                    st.borders = borders.get(bi).copied().and_then(BorderSet::or_none);
                     styles.push(st);
                     date_flags.push(is_date_fmt(nf, &numfmts));
+                }
+                // self-closing <border/> = all sides empty — kept as a
+                // distinct list entry so its index stays addressable
+                "border" if matches!(sec, Sec::Borders) => borders.push(BorderSet::default()),
+                side @ ("left" | "right" | "top" | "bottom") if matches!(sec, Sec::Borders) => {
+                    let mut style = String::new();
+                    for a in e.attributes().flatten() {
+                        if a.key.local_name().as_ref() == "style" {
+                            style = attr_str(&a);
+                        }
+                    }
+                    let edge = border_edge(&style);
+                    match side {
+                        "left" => cur_border.left = edge,
+                        "right" => cur_border.right = edge,
+                        "top" => cur_border.top = edge,
+                        _ => cur_border.bottom = edge,
+                    }
+                }
+                "color" if matches!(sec, Sec::Borders) => {
+                    if let Some(edge) = &mut edge_val {
+                        for a in e.attributes().flatten() {
+                            if a.key.local_name().as_ref() == "rgb" {
+                                edge.color = rgb(&attr_str(&a));
+                            }
+                        }
+                    }
                 }
                 // <numFmt/> elements are self-closing
                 "numFmt" => {
@@ -768,6 +881,18 @@ fn parse_styles(xml: &str) -> (Vec<Style>, Vec<bool>) {
             Ok(quick_xml::events::Event::End(e)) => match e.local_name().as_ref() {
                 "font" if matches!(sec, Sec::Fonts) => fonts.push(std::mem::take(&mut cur_font)),
                 "fill" if matches!(sec, Sec::Fills) => fills.push(std::mem::take(&mut cur_fill)),
+                "border" if matches!(sec, Sec::Borders) => {
+                    borders.push(std::mem::take(&mut cur_border));
+                }
+                "left" | "right" | "top" | "bottom" if matches!(sec, Sec::Borders) => {
+                    match edge_side {
+                        0 => cur_border.left = edge_val,
+                        1 => cur_border.right = edge_val,
+                        2 => cur_border.top = edge_val,
+                        _ => cur_border.bottom = edge_val,
+                    }
+                    edge_val = None;
+                }
                 "xf" if matches!(sec, Sec::Xfs) => {
                     cur_style.bold = fonts.get(font_id).map(|f| f.bold).unwrap_or(false);
                     cur_style.italic = fonts.get(font_id).map(|f| f.italic).unwrap_or(false);
@@ -776,11 +901,13 @@ fn parse_styles(xml: &str) -> (Vec<Style>, Vec<bool>) {
                     cur_style.text_color = fonts.get(font_id).and_then(|f| f.rgb);
                     cur_style.fill_color = fills.get(fill_id).and_then(|f| f.rgb);
                     cur_style.num_fmt = num_fmt_of(num_fmt_id, &numfmts);
+                    cur_style.borders =
+                        borders.get(border_id).copied().and_then(BorderSet::or_none);
                     styles.push(cur_style);
                     date_flags.push(is_date_fmt(num_fmt_id, &numfmts));
                     cur_style = Style::default();
                 }
-                "fonts" | "fills" | "cellXfs" => sec = Sec::None,
+                "fonts" | "fills" | "borders" | "cellXfs" => sec = Sec::None,
                 _ => {}
             },
             Ok(quick_xml::events::Event::Eof) => break,
@@ -790,6 +917,23 @@ fn parse_styles(xml: &str) -> (Vec<Style>, Vec<bool>) {
         buf.clear();
     }
     (styles, date_flags)
+}
+
+/// XLSX border style name → our edge. Only thin/medium/thick exist —
+/// the other line styles collapse to their stroke weight for display.
+/// Absent/"none" styles mean the side has no edge.
+fn border_edge(style: &str) -> Option<BorderEdge> {
+    let weight = match style {
+        "thin" | "hair" | "dashed" | "dotted" | "dashDot" | "dashDotDot" | "slantDashDot"
+        | "double" => BorderWeight::Thin,
+        "medium" | "mediumDashed" | "mediumDashDot" | "mediumDashDotDot" => BorderWeight::Medium,
+        "thick" => BorderWeight::Thick,
+        _ => return None,
+    };
+    Some(BorderEdge {
+        weight,
+        color: None,
+    })
 }
 
 /// numFmtId → our NumFmt: the builtins we model (plain/grouped/currency/
@@ -927,6 +1071,27 @@ fn attr_str(a: &quick_xml::events::attributes::Attribute) -> String {
     quick_xml::escape::unescape(a.value.as_ref())
         .unwrap_or_default()
         .into_owned()
+}
+
+/// `<mergeCell ref="A1:C3">` → (c0, c1, r0, r1) normalized, or None
+/// for anything malformed — the loader skips those like Excel.
+fn merge_ref_of(e: &quick_xml::events::BytesStart) -> Option<(u32, u32, u32, u32)> {
+    let mut rf = String::new();
+    for a in e.attributes().flatten() {
+        if a.key.local_name().as_ref() == "ref" {
+            rf = attr_str(&a);
+        }
+    }
+    let (a, b) = rf.split_once(':')?;
+    let (Ok(a), Ok(b)) = (a.parse::<CellRef>(), b.parse::<CellRef>()) else {
+        return None;
+    };
+    Some((
+        a.col.min(b.col),
+        a.col.max(b.col),
+        a.row.min(b.row),
+        a.row.max(b.row),
+    ))
 }
 
 fn reference_of(e: &quick_xml::events::BytesRef) -> String {

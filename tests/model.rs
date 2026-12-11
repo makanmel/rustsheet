@@ -85,3 +85,48 @@ fn date_days_difference() {
         _ => panic!("expected dates"),
     }
 }
+
+#[test]
+fn style_default_has_no_borders() {
+    // the canonical "unstyled" shape must keep borders: None — an
+    // all-None BorderSet is normalized away by BorderSet::or_none
+    assert_eq!(Style::default().borders, None);
+    assert_eq!(BorderSet::default().or_none(), None);
+    let e = BorderEdge {
+        weight: BorderWeight::Thin,
+        color: None,
+    };
+    assert_eq!(BorderSet::all(e).or_none(), Some(BorderSet::all(e)));
+}
+
+#[test]
+fn border_set_outside_marks_only_perimeter_sides() {
+    let e = BorderEdge {
+        weight: BorderWeight::Thick,
+        color: Some([9, 9, 9]),
+    };
+    // range B2:D4 (cols 1..3, rows 1..3): interior cell C3 gets nothing
+    let (c0, c1, r0, r1) = (1, 3, 1, 3);
+    let inner = BorderSet::outside(2, 2, c0, c1, r0, r1, e);
+    assert_eq!(inner, BorderSet::default());
+    // top-left corner carries its two outer sides only
+    let tl = BorderSet::outside(1, 1, c0, c1, r0, r1, e);
+    assert_eq!(tl.left, Some(e));
+    assert_eq!(tl.top, Some(e));
+    assert_eq!(tl.right, None);
+    assert_eq!(tl.bottom, None);
+    // bottom-right corner, mirrored
+    let br = BorderSet::outside(3, 3, c0, c1, r0, r1, e);
+    assert_eq!(br.right, Some(e));
+    assert_eq!(br.bottom, Some(e));
+    assert_eq!(br.left, None);
+    assert_eq!(br.top, None);
+    // a single-cell selection is perimeter on all four sides
+    assert_eq!(BorderSet::outside(0, 0, 0, 0, 0, 0, e), BorderSet::all(e));
+    // a one-row range: top and bottom both perimeter everywhere
+    let row = BorderSet::outside(2, 5, c0, c1, 5, 5, e);
+    assert_eq!(row.top, Some(e));
+    assert_eq!(row.bottom, Some(e));
+    assert_eq!(row.left, None);
+    assert_eq!(row.right, None);
+}

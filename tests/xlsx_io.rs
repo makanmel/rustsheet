@@ -26,6 +26,7 @@ fn xlsx_round_trip() {
             fill_color: Some([255, 255, 0]),
             align: Some(HAlign::Center),
             num_fmt: None,
+            borders: None,
         }),
     );
     // number formats
@@ -305,6 +306,67 @@ fn xlsx_row_heights_round_trip_points_custom_flags_and_empty_rows() {
 }
 
 #[test]
+fn xlsx_borders_round_trip() {
+    use rustsheet::model::{BorderEdge, BorderSet, BorderWeight};
+    let mut sheet = Sheet::new();
+    sheet.set_raw(&r("A1"), "x");
+    // full thin box + one colored medium side, partial set on another cell
+    sheet.set_style(
+        &r("A1"),
+        Some(Style {
+            borders: Some(BorderSet::all(BorderEdge {
+                weight: BorderWeight::Thin,
+                color: None,
+            })),
+            ..Default::default()
+        }),
+    );
+    sheet.set_style(
+        &r("B2"),
+        Some(Style {
+            borders: Some(BorderSet {
+                top: Some(BorderEdge {
+                    weight: BorderWeight::Medium,
+                    color: Some([0, 0, 255]),
+                }),
+                bottom: Some(BorderEdge {
+                    weight: BorderWeight::Thick,
+                    color: None,
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }),
+    );
+
+    let path = std::env::temp_dir().join(format!("rustsheet_borders_{}.xlsx", std::process::id()));
+    xlsx_io::save_file(&path, &[("S", &sheet, &[])]).unwrap();
+    let book = xlsx_io::load_file(&path).unwrap();
+    std::fs::remove_file(&path).ok();
+    let loaded = &book[0].1;
+
+    // written edges come back as set_border_* outputs — default-color
+    // edges may read back black, which is the documented None→black
+    // fallback
+    let a1 = loaded.style(&r("A1")).and_then(|s| s.borders).unwrap();
+    for e in [a1.left, a1.right, a1.top, a1.bottom] {
+        assert_eq!(
+            e.map(|e| e.weight),
+            Some(BorderWeight::Thin),
+            "A1 side lost"
+        );
+    }
+    let b2 = loaded.style(&r("B2")).and_then(|s| s.borders).unwrap();
+    assert_eq!(b2.top.map(|e| e.weight), Some(BorderWeight::Medium));
+    assert_eq!(b2.top.and_then(|e| e.color), Some([0, 0, 255]));
+    assert_eq!(b2.bottom.map(|e| e.weight), Some(BorderWeight::Thick));
+    assert_eq!(b2.left, None);
+    assert_eq!(b2.right, None);
+    // untouched cells keep no border entry at all
+    assert_eq!(loaded.style(&r("C3")).and_then(|s| s.borders), None);
+}
+
+#[test]
 fn xlsx_loads_row_ht_on_start_and_empty_tags_and_rejects_invalid_sizes() {
     let path = std::env::temp_dir().join(format!(
         "rustsheet_row_ht_attrs_{}.xlsx",
@@ -336,4 +398,72 @@ fn xlsx_loads_row_ht_on_start_and_empty_tags_and_rejects_invalid_sizes() {
     }
     assert_eq!(sheet.raw(&r("A1")), "cell");
     assert_eq!(sheet.row_heights().len(), 2);
+}
+
+#[test]
+fn xlsx_merge_cells_round_trip() {
+    let mut sheet = Sheet::new();
+    sheet.set_raw(&r("A1"), "merged title");
+    sheet.set_raw(&r("B1"), "hidden");
+    sheet.set_raw(&r("A2"), "more");
+    sheet.merge(0, 1, 0, 0).unwrap(); // A1:B1
+
+    let path = std::env::temp_dir().join(format!("rustsheet_merges_{}.xlsx", std::process::id()));
+    xlsx_io::save_file(&path, &[("S", &sheet, &[])]).unwrap();
+    let book = xlsx_io::load_file(&path).unwrap();
+    std::fs::remove_file(&path).ok();
+    let loaded = &book[0].1;
+
+    // the merge survived; anchor keeps content, covered cell reads
+    // through to the anchor
+    assert_eq!(loaded.merge_span(&r("A1")), Some((2, 1)));
+    assert!(loaded.is_covered(&r("B1")));
+    assert_eq!(loaded.merged_anchor(&r("B1")), r("A1"));
+    assert_eq!(loaded.raw(&r("A1")), "merged title");
+    assert_eq!(loaded.raw(&r("A2")), "more");
+    assert_eq!(loaded.iter_merges().count(), 1);
+}
+
+#[test]
+fn xlsx_overlapping_merges_load_tolerantly() {
+    // hand-build a file with overlapping <mergeCell> entries — Excel
+    // accepts the file and skips the losers; so do we
+    let mut sheet = Sheet::new();
+    sheet.merge(0, 1, 0, 0).unwrap();
+    let path =
+        std::env::temp_dir().join(format!("rustsheet_merges_bad_{}.xlsx", std::process::id()));
+    xlsx_io::save_file(&path, &[("S", &sheet, &[])]).unwrap();
+    // inject a second, overlapping mergeCell into the sheet xml
+    let mut archive = zip::ZipArchive::new(Cursor::new(std::fs::read(&path).unwrap())).unwrap();
+    let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    for i in 0..archive.len() {
+        let mut entry = archive.by_index(i).unwrap();
+        let mut data = Vec::new();
+        entry.read_to_end(&mut data).unwrap();
+        if entry.name().unwrap() == "xl/worksheets/sheet1.xml" {
+            let xml = String::from_utf8(data).unwrap();
+            // the writer emits <mergeCells count="N">…</mergeCells>;
+            // without it the replace below no-ops and the test is
+            // vacuous, so fail loudly instead
+            assert!(xml.contains("<mergeCells"), "no mergeCells emitted");
+            let xml = xml.replace(
+                "</mergeCells>",
+                "<mergeCell ref=\"B1:C2\"/><mergeCell ref=\"oops\"/></mergeCells>",
+            );
+            data = xml.into_bytes();
+        }
+        writer
+            .start_file(entry.name().unwrap(), SimpleFileOptions::default())
+            .unwrap();
+        writer.write_all(&data).unwrap();
+    }
+    let out = writer.finish().unwrap().into_inner();
+    std::fs::write(&path, out).unwrap();
+
+    let book = xlsx_io::load_file(&path).unwrap();
+    std::fs::remove_file(&path).ok();
+    let loaded = &book[0].1;
+    // the first valid merge applies; overlap + garbage are skipped
+    assert_eq!(loaded.merge_span(&r("A1")), Some((2, 1)));
+    assert_eq!(loaded.iter_merges().count(), 1);
 }

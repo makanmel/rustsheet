@@ -1326,3 +1326,99 @@ fn row_heights_follow_insert_delete_rows_but_not_columns() {
     assert_eq!(sheet.row_height(4), 100.0);
     assert_eq!(sheet.row_heights().len(), 1);
 }
+
+#[test]
+fn merge_stashes_and_unmerge_restores_covered_raws() {
+    let mut sh = Sheet::new();
+    sh.set_raw(&r("A1"), "head");
+    sh.set_raw(&r("B1"), "5");
+    sh.set_raw(&r("A2"), "=B1*2");
+    assert_eq!(num(&sh, "A2"), 10.0);
+
+    // merge A1:B1 — B1's raw leaves the value graph
+    sh.merge(0, 1, 0, 0).unwrap();
+    assert!(sh.is_covered(&r("B1")));
+    assert!(!sh.is_covered(&r("A1")));
+    assert_eq!(sh.merged_anchor(&r("B1")), r("A1"));
+    assert_eq!(sh.merged_anchor(&r("A1")), r("A1")); // identity off-merge
+    assert_eq!(sh.merge_span(&r("A1")), Some((2, 1)));
+    assert_eq!(sh.raw(&r("B1")), "");
+    // the dependent formula sees B1 as Empty -> 0*2
+    assert_eq!(num(&sh, "A2"), 0.0);
+    assert_eq!(sh.iter_merges().count(), 1);
+
+    // unmerge is lossless — the stash writes back
+    assert!(sh.unmerge(&r("A1")));
+    assert_eq!(sh.raw(&r("B1")), "5");
+    assert_eq!(num(&sh, "A2"), 10.0);
+    assert!(!sh.is_covered(&r("B1")));
+    assert!(!sh.unmerge(&r("A1"))); // second call is a no-op
+}
+
+#[test]
+fn merge_rejects_bad_ranges() {
+    let mut sh = Sheet::new();
+    // 1x1 is not a merge
+    assert!(sh.merge(0, 0, 0, 0).is_err());
+    // past the xlsx edge
+    assert!(sh.merge(16383, 16384, 0, 0).is_err());
+    assert!(sh.merge(0, 0, 1_048_575, 1_048_576).is_err());
+    // overlapping an existing merge fails either way
+    sh.merge(0, 2, 0, 1).unwrap();
+    assert!(sh.merge(1, 3, 0, 1).is_err()); // shares B1:C2
+    assert!(sh.merge(0, 2, 0, 1).is_err()); // identical rect
+    assert!(sh.merge(0, 0, 0, 0).is_err()); // inside it
+    // touching but not overlapping is fine
+    sh.merge(3, 4, 0, 1).unwrap();
+    assert_eq!(sh.iter_merges().count(), 2);
+}
+
+#[test]
+fn merges_shift_with_insert_and_delete() {
+    let mut sh = Sheet::new();
+    sh.merge(1, 3, 1, 2).unwrap(); // B2:D3
+    // insert a row above the merge -> whole span moves down
+    sh.insert_row(0);
+    assert_eq!(sh.merge_span(&r("B3")), Some((3, 2)));
+    assert!(sh.is_covered(&r("D4")));
+    // insert INSIDE the row span -> the merge grows like Excel
+    // (inserting at the top edge would just shift it again)
+    sh.insert_row(3);
+    assert_eq!(sh.merge_span(&r("B3")), Some((3, 3)));
+    assert!(sh.is_covered(&r("D5")));
+    // deleting the anchor row shrinks the merge from the top
+    sh.delete_row(2);
+    assert_eq!(sh.merge_span(&r("B3")), Some((3, 2)));
+    // down to one row it's still a merge (3x1), deleting it drops it
+    sh.delete_row(2);
+    assert_eq!(sh.merge_span(&r("B3")), Some((3, 1)));
+    sh.delete_row(2);
+    assert_eq!(sh.merge_span(&r("B3")), None);
+    assert!(sh.iter_merges().next().is_none());
+    // column ops work the same way
+    sh.merge(1, 3, 5, 6).unwrap();
+    sh.insert_col(2); // inside the col span -> grow
+    assert_eq!(sh.merge_span(&r("B6")), Some((4, 2)));
+    sh.delete_col(0); // before the span -> shift
+    assert_eq!(sh.merge_span(&r("A6")), Some((4, 2)));
+}
+
+#[test]
+fn covered_cells_keep_style_and_block_of_their_own() {
+    use rustsheet::model::Style;
+    let mut sh = Sheet::new();
+    sh.set_raw(&r("B1"), "x");
+    sh.set_style(
+        &r("B1"),
+        Some(Style {
+            bold: true,
+            ..Default::default()
+        }),
+    );
+    sh.merge(0, 1, 0, 0).unwrap();
+    // covered cell keeps its map entry + style; only the raw hid
+    assert!(sh.cell(&r("B1")).is_some());
+    assert!(sh.style(&r("B1")).unwrap().bold);
+    sh.unmerge(&r("A1"));
+    assert_eq!(sh.raw(&r("B1")), "x");
+}

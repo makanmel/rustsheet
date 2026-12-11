@@ -36,6 +36,16 @@ enum Edit {
         old: f32,
         new: f32,
     },
+    /// one merge/unmerge at `anchor`. The merge record carries the
+    /// covered cells' raws, so undo is just unmerge (restore stash)
+    /// and redo of a merge re-drops them — no separate cell edits.
+    Merge {
+        anchor: CellRef,
+        w: u32,
+        h: u32,
+        /// true = this op merged (undo unmerges), false = unmerged
+        added: bool,
+    },
     /// several cell edits grouped as one undo step (paste, fill, delete,
     /// range restyle). Undo applies them in reverse order — a cut-paste
     /// can touch a cell twice, so last-write must restore first.
@@ -58,6 +68,13 @@ impl Edit {
                 format!("width of column {}", CellRef::col_name(*col as u32))
             }
             Edit::Height { row, .. } => format!("height of row {}", row + 1),
+            Edit::Merge { added, .. } => {
+                if *added {
+                    "merge cells".into()
+                } else {
+                    "unmerge cells".into()
+                }
+            }
             Edit::Batch(edits) => match edits.as_slice() {
                 [single] => single.describe(),
                 _ => format!("edit of {} cells", edits.len()),
@@ -195,6 +212,45 @@ impl UndoStack {
         true
     }
 
+    /// Apply a merge of (anchor, w, h) and record it — the covered
+    /// cells' raws are stashed inside the merge, so undo only needs
+    /// to unmerge to restore them.
+    pub fn record_merge(&mut self, sheet: &mut Sheet, anchor: CellRef, w: u32, h: u32) -> bool {
+        if sheet
+            .merge(
+                anchor.col,
+                anchor.col + w - 1,
+                anchor.row,
+                anchor.row + h - 1,
+            )
+            .is_err()
+        {
+            return false;
+        }
+        self.push_edit(Edit::Merge {
+            anchor,
+            w,
+            h,
+            added: true,
+        });
+        true
+    }
+
+    /// Apply an unmerge at `anchor` and record the reverse direction —
+    /// redo calls `merge` again, which re-stashes the same raws.
+    pub fn record_unmerge(&mut self, sheet: &mut Sheet, anchor: CellRef, w: u32, h: u32) -> bool {
+        if !sheet.unmerge(&anchor) {
+            return false;
+        }
+        self.push_edit(Edit::Merge {
+            anchor,
+            w,
+            h,
+            added: false,
+        });
+        true
+    }
+
     pub fn can_undo(&self) -> bool {
         !self.undo.is_empty()
     }
@@ -298,6 +354,24 @@ impl UndoStack {
             Edit::Height { row, old, .. } => {
                 sheet.set_row_height(*row, *old);
             }
+            Edit::Merge {
+                anchor,
+                w,
+                h,
+                added,
+            } => {
+                if *added {
+                    // unmerging writes the stashed raws back by itself
+                    sheet.unmerge(anchor);
+                } else {
+                    let _ = sheet.merge(
+                        anchor.col,
+                        anchor.col + w - 1,
+                        anchor.row,
+                        anchor.row + h - 1,
+                    );
+                }
+            }
             Edit::Batch(edits) => {
                 for e in edits.iter().rev() {
                     if cancel.load(Ordering::Relaxed) || !Self::undo_edit(e, sheet, widths, cancel)
@@ -336,6 +410,23 @@ impl UndoStack {
             }
             Edit::Height { row, new, .. } => {
                 sheet.set_row_height(*row, *new);
+            }
+            Edit::Merge {
+                anchor,
+                w,
+                h,
+                added,
+            } => {
+                if *added {
+                    let _ = sheet.merge(
+                        anchor.col,
+                        anchor.col + w - 1,
+                        anchor.row,
+                        anchor.row + h - 1,
+                    );
+                } else {
+                    sheet.unmerge(anchor);
+                }
             }
             Edit::Batch(edits) => {
                 for e in edits {

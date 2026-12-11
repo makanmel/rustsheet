@@ -1,6 +1,7 @@
 use crate::formula::{CmpOp, Expr, GridOp, adjust_ref, parse_formula};
 use crate::model::{
-    CellRef, MAX_ROW_H_PX, ROW_H_PX, Style, Value, civil_from_days, days_from_civil, days_in_month,
+    CellRef, MAX_MERGE_CELLS, MAX_ROW_H_PX, ROW_H_PX, Style, Value, civil_from_days,
+    days_from_civil, days_in_month,
 };
 use crate::xlsx_io::parse_fmt_code;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -20,10 +21,27 @@ pub struct Cell {
     pub style: Option<Box<Style>>,
 }
 
+/// A merged range — the anchor (map key) owns the rendered content.
+/// `saved` stashes covered cells' raws at merge time and `unmerge`
+/// writes them back: Excel drops covered content permanently, but
+/// keeping it makes unmerge lossless and undo trivially correct.
+#[derive(Debug, Clone)]
+struct Merged {
+    /// span in columns / rows, both >= 1, never 1x1
+    w: u32,
+    h: u32,
+    /// covered-cell raws hidden by the merge (empty raws aren't kept)
+    saved: FxHashMap<CellRef, Arc<str>>,
+}
+
 #[derive(Default, Clone)]
 pub struct Sheet {
     cells: FxHashMap<CellRef, Cell>,
     row_heights: FxHashMap<u32, f32>,
+    /// merge anchor -> record
+    merges: FxHashMap<CellRef, Merged>,
+    /// covered non-anchor cell -> anchor, for O(1) hit testing
+    covered: FxHashMap<CellRef, CellRef>,
     /// bounding box for CSV/navigation
     max_col: u32,
     max_row: u32,
@@ -61,6 +79,113 @@ impl Sheet {
             self.row_heights.insert(row, height);
         }
         true
+    }
+
+    /// Merge the (c0..=c1, r0..=r1) rect under its top-left anchor.
+    /// Covered cells keep their cells-map entries (styles survive) but
+    /// their raws move into the record's `saved` stash so the value
+    /// engine only sees the anchor — unmerge/undo writes them back.
+    /// Rejects 1x1, out-of-xlsx-bounds, overlapping and huge merges;
+    /// the "how much content gets hidden" count is the caller's job
+    /// (it shows the confirmation before calling).
+    pub fn merge(&mut self, c0: u32, c1: u32, r0: u32, r1: u32) -> Result<(), String> {
+        let (w, h) = (c1 - c0 + 1, r1 - r0 + 1);
+        if w == 1 && h == 1 {
+            return Err("a single cell can't be merged".into());
+        }
+        if c1 >= 16384 || r1 >= 1_048_576 {
+            return Err("merge extends past the sheet edge".into());
+        }
+        if w as u64 * h as u64 > MAX_MERGE_CELLS {
+            return Err("merge range is too large".into());
+        }
+        // any cell of the rect already claimed by another merge =
+        // overlap — check both indexes
+        for row in r0..=r1 {
+            for col in c0..=c1 {
+                let cr = CellRef { col, row };
+                if self.covered.contains_key(&cr) || self.merges.contains_key(&cr) {
+                    return Err("range overlaps an existing merge".into());
+                }
+            }
+        }
+        let anchor = CellRef { col: c0, row: r0 };
+        let mut saved = FxHashMap::default();
+        for row in r0..=r1 {
+            for col in c0..=c1 {
+                let cr = CellRef { col, row };
+                if cr == anchor {
+                    continue;
+                }
+                if let Some(c) = self.cells.get_mut(&cr) {
+                    if !c.raw.is_empty() {
+                        saved.insert(cr, std::mem::replace(&mut c.raw, "".into()));
+                    }
+                    c.value = Value::Empty;
+                }
+                self.covered.insert(cr, anchor);
+            }
+        }
+        self.merges.insert(anchor, Merged { w, h, saved });
+        // covered raws left the value graph — re-evaluate dependents
+        if !self.merges.get(&anchor).unwrap().saved.is_empty() {
+            self.recalc();
+        }
+        Ok(())
+    }
+
+    /// Remove the merge anchored at `anchor` and restore the covered
+    /// raws it stashed. No-op when the anchor isn't a merge.
+    pub fn unmerge(&mut self, anchor: &CellRef) -> bool {
+        let Some(m) = self.merges.remove(anchor) else {
+            return false;
+        };
+        for row in anchor.row..anchor.row + m.h {
+            for col in anchor.col..anchor.col + m.w {
+                self.covered.remove(&CellRef { col, row });
+            }
+        }
+        for (cr, raw) in &m.saved {
+            if let Some(c) = self.cells.get_mut(cr) {
+                c.raw = raw.clone();
+            } else {
+                // the cell was deleted while merged — revive it bare
+                self.cells.insert(
+                    *cr,
+                    Cell {
+                        raw: raw.clone(),
+                        value: Value::Empty,
+                        style: None,
+                    },
+                );
+            }
+        }
+        if !m.saved.is_empty() {
+            self.recalc();
+        }
+        true
+    }
+
+    /// The anchor of the merge `cell` belongs to — itself when it isn't
+    /// covered or anchored (the identity case simplifies callers).
+    pub fn merged_anchor(&self, cell: &CellRef) -> CellRef {
+        self.covered.get(cell).copied().unwrap_or(*cell)
+    }
+
+    /// True when `cell` is a non-anchor member of a merge — such cells
+    /// don't render or take edits.
+    pub fn is_covered(&self, cell: &CellRef) -> bool {
+        self.covered.contains_key(cell)
+    }
+
+    /// Every merge as (anchor, w, h) — file IO and the paint loop.
+    pub fn iter_merges(&self) -> impl Iterator<Item = (&CellRef, u32, u32)> {
+        self.merges.iter().map(|(a, m)| (a, m.w, m.h))
+    }
+
+    /// The (w, h) span when `cell` anchors a merge.
+    pub fn merge_span(&self, anchor: &CellRef) -> Option<(u32, u32)> {
+        self.merges.get(anchor).map(|m| (m.w, m.h))
     }
 
     pub fn raw(&self, r: &CellRef) -> &str {
@@ -208,6 +333,72 @@ impl Sheet {
     /// `Expr::adjusted` (a deleted ref serializes as `#REF!` inline,
     /// same as Excel). One recalc at the end.
     fn shift_grid(&mut self, op: GridOp) {
+        // merges move with the grid: an insert inside a span grows it
+        // (insert at the edge only shifts it, like Excel), a delete
+        // intersecting it shrinks it, a span reduced to one cell or
+        // fully eaten drops. Stashed raws remap like cell positions.
+        if !self.merges.is_empty() {
+            let col_op = matches!(op, GridOp::InsertCol(_) | GridOp::DeleteCol(_));
+            let (axis_i, inserting) = match op {
+                GridOp::InsertCol(i) | GridOp::InsertRow(i) => (i, true),
+                GridOp::DeleteCol(i) | GridOp::DeleteRow(i) => (i, false),
+            };
+            // one axis (columns or rows) at a time — the untouched axis
+            // maps identically, so it just falls out of the span remap
+            let axis = |line: u32| -> Option<u32> {
+                adjust_ref(
+                    CellRef {
+                        col: line,
+                        row: line,
+                    },
+                    op,
+                    false,
+                )
+                .map(|r| if col_op { r.col } else { r.row })
+            };
+            // survivors of a span carry their new positions; an insert
+            // strictly inside adds a member the op didn't map. Only the
+            // op's own axis remaps — the other passes through as-is.
+            let map_span = |start: u32, len: u32, touched: bool| -> Option<(u32, u32)> {
+                if !touched {
+                    return Some((start, len));
+                }
+                let kept: Vec<u32> = (start..start + len).filter_map(axis).collect();
+                let first = *kept.first()?;
+                let grow = (inserting && axis_i > start && axis_i < start + len) as u32;
+                Some((first, kept.len() as u32 + grow))
+            };
+            let old_merges = std::mem::take(&mut self.merges);
+            let mut new_merges = FxHashMap::default();
+            for (a, m) in old_merges {
+                let Some((r0, h)) = map_span(a.row, m.h, !col_op) else {
+                    continue; // all span rows deleted
+                };
+                let Some((c0, w)) = map_span(a.col, m.w, col_op) else {
+                    continue; // all span cols deleted
+                };
+                if w == 1 && h == 1 {
+                    continue; // degenerate merge — Excel drops it too
+                }
+                let saved: FxHashMap<CellRef, Arc<str>> = m
+                    .saved
+                    .into_iter()
+                    .filter_map(|(cr, raw)| adjust_ref(cr, op, false).map(|p| (p, raw)))
+                    .collect();
+                new_merges.insert(CellRef { col: c0, row: r0 }, Merged { w, h, saved });
+            }
+            self.merges = new_merges;
+            self.covered.clear();
+            for (a, m) in &self.merges {
+                for row in a.row..a.row + m.h {
+                    for col in a.col..a.col + m.w {
+                        if col != a.col || row != a.row {
+                            self.covered.insert(CellRef { col, row }, *a);
+                        }
+                    }
+                }
+            }
+        }
         if matches!(op, GridOp::InsertRow(_) | GridOp::DeleteRow(_)) {
             self.row_heights = std::mem::take(&mut self.row_heights)
                 .into_iter()
