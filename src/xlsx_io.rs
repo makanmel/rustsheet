@@ -337,21 +337,31 @@ fn load_sheet_part(
         }
     }
 
-    // pass 1: collect cells; shared-formula followers resolved in pass 2
+    // Resolved cells apply as the parser completes them; only
+    // shared-formula followers defer (their master may appear later),
+    // so a huge sheet doesn't buffer a second copy of every cell.
     struct Pending {
         r: CellRef,
         raw: Option<String>,
         style: Option<usize>,
         shared_si: Option<usize>,
-        ctype: String,
+        /// `t` attribute boiled down: 0=plain, 1=shared-string, 2=bool
+        ctype: u8,
     }
-    let mut pending: Vec<Pending> = Vec::new();
+    // shared-formula followers only — everything else applies at </c>
+    let mut deferred: Vec<Pending> = Vec::new();
     // <mergeCell ref="A1:C3"> rects collected during the cell scan —
     // applied after load so covered raws stash like a live merge
     let mut merges: Vec<(u32, u32, u32, u32)> = Vec::new();
     // shared-formula masters: si -> (pos, formula text)
     let mut masters: std::collections::HashMap<usize, (CellRef, String)> =
         std::collections::HashMap::new();
+    // style index → set_style — shared by immediate + deferred paths
+    let apply_style = |sheet: &mut Sheet, r: &CellRef, si: Option<usize>| {
+        if let Some(st) = si.and_then(|i| styles.get(i)) {
+            sheet.set_style(r, Some(*st));
+        }
+    };
     {
         let mut rdr = quick_xml::Reader::from_str(&sheet_xml);
         rdr.config_mut().trim_text(false);
@@ -364,7 +374,7 @@ fn load_sheet_part(
                 raw: None,
                 style: None,
                 shared_si: None,
-                ctype: String::new(),
+                ctype: 0,
             };
             for a in e.attributes().flatten() {
                 match a.key.local_name().as_ref() {
@@ -374,7 +384,13 @@ fn load_sheet_part(
                         }
                     }
                     "s" => p.style = attr_str(&a).parse().ok(),
-                    "t" => p.ctype = attr_str(&a),
+                    "t" => {
+                        p.ctype = match attr_str(&a).as_str() {
+                            "s" => 1,
+                            "b" => 2,
+                            _ => 0,
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -457,7 +473,7 @@ fn load_sheet_part(
                         in_is = false;
                         if let Some(p) = cur.as_mut() {
                             if p.raw.is_none() && !v_text.is_empty() {
-                                p.raw = Some(v_text.clone());
+                                p.raw = Some(std::mem::take(&mut v_text));
                             }
                         }
                     }
@@ -471,12 +487,12 @@ fn load_sheet_part(
                                     .and_then(|si| date_flags.get(si))
                                     .copied()
                                     .unwrap_or(false);
-                                p.raw = Some(match p.ctype.as_str() {
-                                    "s" => shared
+                                p.raw = Some(match p.ctype {
+                                    1 => shared
                                         .get(v_text.parse::<usize>().unwrap_or(0))
                                         .cloned()
                                         .unwrap_or_default(),
-                                    "b" => {
+                                    2 => {
                                         if v_text.trim() == "1" {
                                             "TRUE".into()
                                         } else {
@@ -495,20 +511,53 @@ fn load_sheet_part(
                                             })
                                             .unwrap_or_else(|_| v_text.clone())
                                     }
-                                    _ => v_text.clone(),
+                                    _ => std::mem::take(&mut v_text),
                                 });
                             }
-                            pending.push(p);
+                            // a shared follower's formula resolves in
+                            // pass 2; everything else applies now so
+                            // cell data isn't buffered a second time
+                            if p.shared_si.is_some() {
+                                deferred.push(p);
+                            } else {
+                                if let Some(raw) = &p.raw {
+                                    if !raw.is_empty() {
+                                        sheet.set_raw_bulk(&p.r, raw);
+                                    }
+                                }
+                                apply_style(&mut sheet, &p.r, p.style);
+                            }
                         }
                         v_text.clear();
                     }
                     _ => {}
                 },
                 Ok(quick_xml::events::Event::Empty(e)) => {
-                    // self-closing <c r="A1" s="3"/> — write_blank output:
-                    // a styled-but-empty cell, no children to wait for
                     match e.local_name().as_ref() {
-                        "c" => pending.push(pending_attrs(&e)),
+                        // self-closing <c r="A1" s="3"/> — write_blank
+                        // output: a styled-but-empty cell, applied now
+                        "c" => {
+                            let p = pending_attrs(&e);
+                            apply_style(&mut sheet, &p.r, p.style);
+                        }
+                        // self-closing <f t="shared" si="0"/> — how Excel
+                        // actually writes shared-formula followers
+                        "f" => {
+                            if let Some(p) = cur.as_mut() {
+                                let mut shared_f = false;
+                                let mut si = None;
+                                for a in e.attributes().flatten() {
+                                    match a.key.local_name().as_ref() {
+                                        "t" => shared_f = attr_str(&a) == "shared",
+                                        "si" => si = attr_str(&a).parse().ok(),
+                                        _ => {}
+                                    }
+                                }
+                                if shared_f {
+                                    p.shared_si = si;
+                                }
+                            }
+                        }
                         "row" => read_row_height(&e, &mut sheet),
                         "mergeCell" => {
                             if let Some(rect) = merge_ref_of(&e) {
@@ -526,35 +575,33 @@ fn load_sheet_part(
         }
     }
 
-    for p in pending {
-        let raw = match p.raw {
-            Some(r) if !r.is_empty() => Some(r),
-            _ => match p.shared_si {
-                // follower of a shared formula: shift the master to here
-                Some(si) => masters.get(&si).and_then(|(mp, f)| {
-                    crate::formula::parse_formula(f).ok().map(|e| {
-                        let s = e.shifted(
-                            p.r.col as i64 - mp.col as i64,
-                            p.r.row as i64 - mp.row as i64,
-                        );
-                        if s.has_shift_error() {
-                            "#REF!".into()
-                        } else {
-                            format!("={}", s.to_source())
-                        }
-                    })
-                }),
-                None => None,
-            },
-        };
-        if let Some(raw) = raw {
-            sheet.set_raw_bulk(&p.r, &raw);
-        }
-        if let Some(si) = p.style {
-            if let Some(st) = styles.get(si) {
-                sheet.set_style(&p.r, Some(*st));
+    // pass 2: shared-formula followers — the master's formula shifted
+    // to each follower's position wins; the file's cached <v> stays as
+    // the fallback when the master can't be resolved. Style goes last
+    // (set_raw_bulk inserts a fresh cell and would clear it).
+    for p in deferred {
+        let shifted = p
+            .shared_si
+            .and_then(|si| masters.get(&si))
+            .and_then(|(mp, f)| {
+                crate::formula::parse_formula(f).ok().map(|e| {
+                    let s = e.shifted(
+                        p.r.col as i64 - mp.col as i64,
+                        p.r.row as i64 - mp.row as i64,
+                    );
+                    if s.has_shift_error() {
+                        "#REF!".into()
+                    } else {
+                        format!("={}", s.to_source())
+                    }
+                })
+            });
+        if let Some(raw) = shifted.or(p.raw) {
+            if !raw.is_empty() {
+                sheet.set_raw_bulk(&p.r, &raw);
             }
         }
+        apply_style(&mut sheet, &p.r, p.style);
     }
     sheet.finish_bulk();
     // merges last — covered raws found in the file stash inside the

@@ -11,7 +11,7 @@ Windows dev box. One binary `rustsheet.exe`.
 ## Commands
 - `cargo run --release` — run (debug is slow on big files)
 - `cargo fmt` after edits — always
-- `cargo check` fast verify; `cargo test` 137 tests, all green
+- `cargo check` fast verify; `cargo test` 161 tests, all green
 - `cargo build --release` FAILS with "Access is denied" while the app is
   running — ask the user to close it first
 
@@ -61,21 +61,19 @@ Windows dev box. One binary `rustsheet.exe`.
 - `clippy::redundant_field_names` on `Expr::Ref { ref_: .. }` — keep the
   struct literal with the field name or silence the lint
 
-## Current state — v0.8.0 (released)
-GitHub Release v0.8.0 has `rustsheet.exe` attached (v0.7.0 = huge-
-selection guard + cancellable ops + fast style undo, v0.6.0 = row
-heights + sort, v0.3.0 at 43d0967). v0.8.0 adds: cell borders —
-Copy `Option<BorderSet>` of four `Option<BorderEdge>` sides
-(Thin/Medium/Thick + optional color), Borders dropdown
-(All/Outside/Thick outside/Bottom/None) via a position-aware worker +
-BigOp replay, post-range-frame paint pass, xlsx borders/borderId
-round-trip; Merge & Center — `merges` anchor->Merged{w,h,saved} +
-`covered` index on Sheet, stashed covered raws restore on
-unmerge/undo (Excel drops them permanently — ours doesn't), toolbar
-toggle + hidden-content confirm, covered cells skip paint/input with
-click/typing redirecting to anchor, merges shift/grow/shrink/drop on
-row/col ops, xlsx <mergeCell> round-trip, Edit::Merge one-step undo.
-About/README/SPEC updated with the release.
+## Current state — v0.9.0 (released)
+GitHub Release v0.9.0 has `rustsheet.exe` attached (v0.8.0 = cell
+borders + Merge & Center, v0.7.0 = huge-selection guard + cancellable
+ops + fast style undo, v0.3.0 at 43d0967). v0.9.0 adds: document
+tabs — `DocTab` parks per-doc state, active doc stays on SheetApp
+fields (SheetTab pattern), strip under the status bar with dirty '*'
+and [x]/context Close, Ctrl+Tab cycles docs and Ctrl+PgUp/PgDn +
+Ctrl+` cycle sheets, Confirm::New/Open replaced by always-open-in-
+new-tab, busy-gated switches with discarded in-cell edits; status-bar
+selection stats — `Sheet::sel_stats(&[rects])` one O(#cells) pass,
+Avg/Count/Sum right-aligned on a (sel_anchor, selected, sheet_rev)
+cache key, merge-covered cells skipped, bulk raws fall back to
+`literal_value`. About/README/SPEC updated with the release.
 
 ## Recent work — 2026-02-13
 - Backlog 4b DONE: Merge & Center. Sheet keeps `merges` (anchor ->
@@ -416,26 +414,103 @@ About/README/SPEC updated with the release.
     merge_range + tolerant parse; CSV ignores. Edit::Merge one-step
     undo. Max span MAX_MERGE_CELLS=100k; merges shift/grow/shrink/drop
     on row/col ops.
-4c. Status-bar selection stats — Excel-style "Avg/Count/Sum" of the
-    current selection, right-aligned in the status bar; recompute on
-    selection or value change over cached Values (numbers+dates count
-    for sum, all nonempty for count); empty/single-cell selection shows
-    nothing
-4d. Document tabs (multiple open workbooks) — new DocTab struct parking
-    {sheet, undo, col_widths, tabs, active_tab, sel, sel_anchor, scroll,
-    last_sel, file_path, dirty, bar_buf, find_hits/find_dirty}; the
-    ACTIVE doc keeps its state on SheetApp's existing flat fields and
-    swaps on switch (same pattern SheetTab uses for sheets — avoids a
-    self.doc() rename everywhere). clip + pick_* + find_text stay
-    app-global so copy/paste works across docs. Tab strip above the
-    sheet tabs: file name or "Untitled N", '*' on dirty, [x] close.
-    New/Open create a doc (New parks current, Open replaces flow);
-    close with unsaved changes reuses Confirm dialog. Editing/drag
-    states (resize_*, sel_drag, fill_drag, grid_menu) reset on switch.
-    Keys: Ctrl+Tab / Ctrl+Shift+Tab cycle docs; Ctrl+PgUp/PgDn AND
-    Ctrl+` cycle sheets within the active doc (Excel uses PgUp/PgDn;
-    ` is a laptop-friendly alias). Careful: Ctrl+Tab must be read via
-    ctx.input before any widget swallows it; focus formula-bar caveat
+4c. Status-bar selection stats DONE — `Sheet::sel_stats(&[rects])`
+    iterates the sparse cell map once (O(#cells), not rect area), so
+    whole-column selections cost the same as small ones; overlapping
+    rects can't double-count and covered merge members are skipped.
+    Count = every non-empty cell; Sum/Avg see Number+Date only (text
+    and bools count like Excel's range SUM ignores them); a cell not
+    yet recalced (set_raw_bulk) falls back to `literal_value` on its
+    raw. App caches into `stats` keyed on (sel_anchor, selected,
+    sheet_rev) — `sheet_rev` bumps at every sheet swap/set_extern —
+    and draws right-aligned "Avg: X Count: N Sum: Y" whenever the
+    selection holds >=1 non-empty cell (Excel semantics, single cell
+    included); the old 20k-cell inline Count/Sum block is gone.
+    Three engine regressions in tests/engine.rs.
+4d. Document tabs DONE — `DocTab` parks {sheet, undo, col_widths, tabs,
+    active_tab, sel, sel_anchor, scroll, last_sel, file_path, dirty,
+    bar_buf, find_hits, find_dirty, untitled, sheet_rev}; the ACTIVE
+    doc lives on SheetApp's flat fields and swaps via park_doc/
+    unpark_doc (SheetTab pattern — no self.doc() rename). Strip sits
+    between the sheet tabs and status bar (later-declared
+    TopBottomPanel::bottom stacks ABOVE earlier ones): file name or
+    "Untitled N" (untitled_count never reuses N), '*' on dirty, frameless
+    [×] + context-menu Close. New parks current and opens fresh —
+    Confirm::New/Open are GONE (nothing is replaced); Open reuses the
+    pristine single doc else opens a new tab; [×] on a dirty doc
+    switches it in and prompts via Confirm::CloseDoc. Window close
+    prompts dirty parked docs one at a time (switch_doc + Confirm::Exit).
+    Switch/close BLOCKED while busy: run_job clones sheet+undo into the
+    worker and poll_job lands JobDone on the LIVE fields — no result
+    tagging needed, the busy gate is the fix. Same latent race existed
+    in switch_tab/delete_tab (commit() queues a worker, then the swap
+    ran anyway): both now re-check busy after commit. Doc switches
+    DISCARD the in-cell edit (reset_doc_transients) — committing would
+    route the worker's result to the wrong doc. sheet_rev is parked
+    per-doc and stats_key reset on doc ops (4c cache can't alias).
+    Keys read FIRST in update() via input_mut().consume_key before any
+    widget exists: Ctrl+Tab/Ctrl+Shift+Tab docs, Ctrl+PgDn/PgUp and
+    Ctrl+` sheets (Shift+` = backward). clip/pick_*/find_text stay
+    app-global. Pitfall: the IDE's open app.rs buffer repeatedly
+    REVERTED scattered edit regions mid-task — re-apply and verify on
+    disk when app.rs is open in the IDE. First-use fixes: the strip
+    called close_doc INSIDE `for i in 0..docs.len()` — the fixed range
+    then visited dead indices (panic in doc_title at docs[i]); clicks
+    are now collected and applied after the loop. close_doc_now used
+    to unpark_doc unconditionally, so closing a PARKED doc overwrote
+    the live doc's fields with the neighbour's state (data loss); it
+    now only unparks when the active doc was removed, else just
+    adjusts active_doc. doc_title/doc_dirty use docs.get(i) so a stale
+    Confirm::CloseDoc index can't OOB. Rapid-open hang fixes:
+    open_doc during a job now QUEUES paths (pending_opens VecDeque,
+    drained one per completion in update) instead of dropping them;
+    Working overlay Cancel now calls detach_job (drops job_rx so the
+    worker's send lands nowhere) — flag-aware loops still abort early,
+    uninterruptible loads finish detached and get discarded;
+    set_extern (O(cells) snapshot+recalc) moved into the load worker
+    so poll_job's book path keeps only cheap resets; sel_stats has a
+    1x1 fast path (direct lookup) so clicking a big sheet no longer
+    scans every cell. Toolbar New button removed (doc strip "+").
+    7 app regressions; 164 tests.
+    Load OOM (the "freeze" = WerFault capturing a dump on alloc-abort,
+    seen at 3.4GB): the xlsx loader buffered EVERY cell in a pending
+    Vec — now cells apply at </c>, only shared-formula followers defer;
+    ctype is a u8 code; v_text moves instead of cloning; self-closing
+    <f t="shared" si="n"/> (Excel's actual follower form) now records
+    shared_si so follower formulas restore (previously dead code — the
+    start-tag path never saw it) with the cached <v> as fallback.
+    csv load_string no longer copies the whole file to strip \r —
+    quoted fields skip CR per char, unquoted borrow or rebuild.
+    ATTEMPTED & REVERTED: gating set_extern's snapshot on formulas
+    containing '!' — unsound, ! refs can be typed after the map was
+    built and eval can't lazily rebuild it (broke 3 engine tests).
+    CONFIRMED root cause of the "still freezes" report: a 1M-row CSV
+    whose every cell is =A{prev}+1 overflows even the 1GiB recalc
+    thread stack (STATUS_STACK_OVERFLOW → WerFault suspends → frozen
+    window, no panic log). FIX: recalc now walks Expr::Cell edges with
+    an explicit heap work stack (eval_order, iterative post-order DFS)
+    and evaluates in deps-first order — every cell read becomes a memo
+    hit so eval_cell recursion only spans the expression tree. Second
+    loop resolves literals/parse-errors/stragglers in O(1). The 1GiB
+    thread stays as a safety net for chains pulled sideways through
+    range reads (evaluated out of order) — a range depending on a
+    million-deep chain can still recurse. cell_deps collects Expr::Cell
+    refs only (ranges/sheet refs don't chain-recurse). Regression:
+    csv_io::deep_dependency_chain_no_stack_overflow (1M rows, ~10s
+    release). open_doc dedupes: re-opening a file that's already in a
+    doc tab focuses it instead of loading a second copy (live doc's
+    path is self.file_path — its docs slot is a placeholder; parked
+    docs keep theirs); repeat picks while busy queue once, and the
+    queued status names the file + count instead of appending onto
+    itself ("… queued (1) queued (2)").
+    Doc strip UX: hidden entirely when docs.len()==1 (a lone Untitled
+    is just "the window"; its × only reset it to Untitled N+1 anyway,
+    and the strip/context-menu are the only close_doc entries). With
+    2+ docs: per-tab × icons gone — ONE right-aligned × closes the
+    ACTIVE doc; per-tab context-menu Close stays for non-active docs.
+    Window title now uses doc_title (was literal "Sheet" fallback for
+    untitled docs): "Untitled 23 — RustSheet", "*name" when dirty.
+    166 tests.
 4e. DONE — huge-selection guard + cancellable jobs + fast style undo.
     Shipped: >1M-cell gate with Used-range-only/Continue/Cancel modal
     (pending_big: Option<BigOp>, finish_big, used_sel_range); worker-

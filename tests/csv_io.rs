@@ -69,3 +69,17 @@ fn load_crlf_and_trailing() {
     assert_eq!(num(&sh, "A1"), 1.0);
     assert_eq!(num(&sh, "B2"), 4.0);
 }
+
+#[test]
+fn deep_dependency_chain_no_stack_overflow() {
+    // the real-world freeze: a 1M-row sheet where every cell depends
+    // on the one above — recalc's DFS must not overflow the stack
+    let mut csv = String::with_capacity(21_000_000);
+    csv.push_str("1;=A1*2\n");
+    for i in 1..1_000_000u32 {
+        csv.push_str(&format!("=A{i}+1;=A{}*2\n", i + 1));
+    }
+    let sh = csv_io::load_string(&csv).unwrap();
+    assert_eq!(num(&sh, "A1000000"), 1_000_000.0);
+    assert_eq!(num(&sh, "B1"), 2.0);
+}

@@ -34,6 +34,26 @@ struct Merged {
     saved: FxHashMap<CellRef, Arc<str>>,
 }
 
+/// Excel-style status-bar stats over a selection: `count` is every
+/// non-empty cell (Excel's Count — numbers, text, booleans, errors),
+/// while `sum`/`nums` only see Number and Date cells, like range SUM
+/// which ignores text and booleans.
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+pub struct SelStats {
+    /// non-empty cells in the selection
+    pub count: u64,
+    /// cells feeding Sum/Avg — the app hides those labels when zero
+    pub nums: u64,
+    pub sum: f64,
+}
+
+impl SelStats {
+    /// Mean of the numeric members — only call when `nums > 0`.
+    pub fn avg(&self) -> f64 {
+        self.sum / self.nums as f64
+    }
+}
+
 #[derive(Default, Clone)]
 pub struct Sheet {
     cells: FxHashMap<CellRef, Cell>,
@@ -209,6 +229,91 @@ impl Sheet {
 
     pub fn iter_cells(&self) -> impl Iterator<Item = (&CellRef, &Cell)> {
         self.cells.iter()
+    }
+
+    /// Selection stats over `(c0, c1, r0, r1)` rects — iterates the
+    /// sparse cell map once, so a whole-column selection costs
+    /// O(#cells), not O(rect area). Several rects act as a union and
+    /// each occupied cell is visited once, so overlapping rects can't
+    /// double-count. Covered merge members are skipped (the anchor
+    /// carries the value). A cell still awaiting recalc (bulk load)
+    /// falls back to interpreting its raw text with the typing rules.
+    pub fn sel_stats(&self, rects: &[(u32, u32, u32, u32)]) -> SelStats {
+        let mut st = SelStats::default();
+        if rects.is_empty() {
+            return st;
+        }
+        // single cell: a direct lookup beats scanning every occupied
+        // cell — the usual case on huge sheets
+        if rects.len() == 1 && rects[0].0 == rects[0].1 && rects[0].2 == rects[0].3 {
+            let (c0, _, r0, _) = rects[0];
+            let cr = CellRef { col: c0, row: r0 };
+            let Some(cell) = self.cells.get(&cr) else {
+                return st;
+            };
+            if self.covered.contains_key(&cr) {
+                return st;
+            }
+            let tmp;
+            let v = match &cell.value {
+                Value::Empty if !cell.raw.is_empty() => {
+                    tmp = literal_value(&cell.raw);
+                    &tmp
+                }
+                v => v,
+            };
+            if matches!(v, Value::Empty) {
+                return st;
+            }
+            st.count = 1;
+            match v {
+                Value::Number(n) => {
+                    st.nums = 1;
+                    st.sum = *n;
+                }
+                Value::Date(d) => {
+                    st.nums = 1;
+                    st.sum = *d as f64;
+                }
+                _ => {}
+            }
+            return st;
+        }
+        let inside = |r: &CellRef| {
+            rects
+                .iter()
+                .any(|&(c0, c1, r0, r1)| r.col >= c0 && r.col <= c1 && r.row >= r0 && r.row <= r1)
+        };
+        for (cr, cell) in &self.cells {
+            if !inside(cr) || self.covered.contains_key(cr) {
+                continue;
+            }
+            // value stays Empty mid-bulk-load until finish_bulk recalcs
+            let tmp;
+            let v = match &cell.value {
+                Value::Empty if !cell.raw.is_empty() => {
+                    tmp = literal_value(&cell.raw);
+                    &tmp
+                }
+                v => v,
+            };
+            if matches!(v, Value::Empty) {
+                continue;
+            }
+            st.count += 1;
+            match v {
+                Value::Number(n) => {
+                    st.nums += 1;
+                    st.sum += *n;
+                }
+                Value::Date(d) => {
+                    st.nums += 1;
+                    st.sum += *d as f64;
+                }
+                _ => {}
+            }
+        }
+        st
     }
 
     /// Set raw text (typing semantics), re-evaluate everything.
@@ -429,10 +534,13 @@ impl Sheet {
         self.max_col = self.cells.keys().map(|r| r.col).max().unwrap_or(0);
         self.max_row = self.cells.keys().map(|r| r.row).max().unwrap_or(0);
 
-        // eval_cell recurses once per dependency level; a chain a million
-        // cells deep would overflow the default 8 MiB stack, so the whole
-        // evaluation runs on a scoped thread with a large (lazily committed)
-        // stack instead.
+        // A dependency chain can run a million cells deep — no thread
+        // stack survives that. eval_order walks cell→cell edges with an
+        // explicit heap work stack and returns a deps-first order;
+        // evaluating in it keeps every Expr::Cell read memo-warm, so
+        // eval_cell's recursion only spans the expression tree itself.
+        // The big-stack thread stays as a safety net for chains pulled
+        // in sideways through range reads (evaluated out of order).
         std::thread::scope(|s| {
             std::thread::Builder::new()
                 .stack_size(1 << 30)
@@ -440,7 +548,19 @@ impl Sheet {
                     let keys: Vec<CellRef> = self.cells.keys().copied().collect();
                     let mut memo: FxHashMap<CellRef, Value> = FxHashMap::default();
                     let mut visiting: FxHashSet<CellRef> = FxHashSet::default();
+                    for k in self.eval_order(&keys) {
+                        let mut stack = Vec::new();
+                        let v = self.eval_cell(&k, &mut memo, &mut visiting, &mut stack);
+                        if let Some(c) = self.cells.get_mut(&k) {
+                            c.value = v;
+                        }
+                    }
+                    // literals, parse errors and cells the dep walk
+                    // skipped — each resolves in O(1) off the memo
                     for k in keys {
+                        if memo.contains_key(&k) {
+                            continue;
+                        }
                         let mut stack = Vec::new();
                         let v = self.eval_cell(&k, &mut memo, &mut visiting, &mut stack);
                         if let Some(c) = self.cells.get_mut(&k) {
@@ -452,6 +572,86 @@ impl Sheet {
                 .join()
                 .expect("recalc thread panicked");
         });
+    }
+
+    /// Deps-first order over `Expr::Cell` edges via iterative post-order
+    /// DFS — the heap `work` stack, not the call stack, absorbs depth.
+    /// Literals, missing cells and parse errors are skipped (eval_cell
+    /// resolves them in O(1)); back-edges aren't pushed so a cycle
+    /// can't loop forever — its members still land in the order and
+    /// eval's own `visiting` check emits the #CYCLE!.
+    fn eval_order(&self, keys: &[CellRef]) -> Vec<CellRef> {
+        let mut order: Vec<CellRef> = Vec::with_capacity(self.cells.len());
+        let mut seen: FxHashSet<CellRef> = FxHashSet::default();
+        let mut deps: Vec<CellRef> = Vec::new();
+        for &k in keys {
+            if seen.contains(&k) {
+                continue;
+            }
+            let base = order.len();
+            let mut work: Vec<(CellRef, bool)> = vec![(k, false)];
+            let mut path: FxHashSet<CellRef> = FxHashSet::default();
+            while let Some((r, exit)) = work.pop() {
+                if exit {
+                    path.remove(&r);
+                    order.push(r);
+                    continue;
+                }
+                if seen.contains(&r) || path.contains(&r) {
+                    continue;
+                }
+                let Some(src) = self.cells.get(&r).and_then(|c| c.raw.strip_prefix('=')) else {
+                    continue; // literal or missing — not a dep node
+                };
+                match parse_formula(src) {
+                    Err(_) => {
+                        seen.insert(r); // eval writes the #ERR!
+                    }
+                    Ok(expr) => {
+                        path.insert(r);
+                        work.push((r, true));
+                        Self::cell_deps(&expr, &mut deps);
+                        for d in deps.drain(..) {
+                            if !seen.contains(&d)
+                                && !path.contains(&d)
+                                && self.cells.get(&d).is_some_and(|c| c.raw.starts_with('='))
+                            {
+                                work.push((d, false));
+                            }
+                        }
+                    }
+                }
+            }
+            seen.extend(order[base..].iter().copied());
+        }
+        order
+    }
+
+    /// Direct `Expr::Cell` dependencies anywhere in the tree — the only
+    /// edges that recurse through eval_cell as a dependency chain
+    /// (ranges read cached values, sheet refs read the extern map).
+    /// Expression depth is bounded by formula length, so plain
+    /// recursion is fine here.
+    fn cell_deps(e: &Expr, out: &mut Vec<CellRef>) {
+        match e {
+            Expr::Cell(r) => out.push(r.cell),
+            Expr::Neg(i) => Self::cell_deps(i, out),
+            Expr::Concat(a, b)
+            | Expr::Add(a, b)
+            | Expr::Sub(a, b)
+            | Expr::Mul(a, b)
+            | Expr::Div(a, b)
+            | Expr::Cmp(_, a, b) => {
+                Self::cell_deps(a, out);
+                Self::cell_deps(b, out);
+            }
+            Expr::Func(_, args) => {
+                for a in args {
+                    Self::cell_deps(a, out);
+                }
+            }
+            _ => {}
+        }
     }
 
     /// DFS evaluation with memoization + cycle detection.

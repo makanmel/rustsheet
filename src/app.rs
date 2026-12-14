@@ -1,11 +1,12 @@
 use eframe::egui;
 use rustsheet::csv_io;
-use rustsheet::engine::Sheet;
+use rustsheet::engine::{SelStats, Sheet};
 use rustsheet::find::{Search, next_hit};
 use rustsheet::formula::parse_formula;
 use rustsheet::model::{BorderEdge, BorderSet, BorderWeight, CellRef, Style, Value};
 use rustsheet::sort::sort_range_cancel;
 use rustsheet::undo::UndoStack;
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -465,12 +466,27 @@ pub struct SheetApp {
     /// a >1M-cell mutation waiting for the user's used-range-only /
     /// continue / cancel answer
     pending_big: Option<BigOp>,
+    /// files picked while a job was running — opened one at a time
+    /// once each job lands so rapid opens queue instead of dropping
+    pending_opens: VecDeque<PathBuf>,
     /// workbook tabs — every sheet including the active one; the
     /// active slot holds the name only, its data lives on self.sheet/
     /// self.undo/self.col_widths and swaps in on switch_tab
     tabs: Vec<SheetTab>,
     /// index into `tabs` of the visible sheet
     active_tab: usize,
+    /// open documents — the active slot is a placeholder; its live
+    /// state sits on this struct's flat fields and swaps in/out via
+    /// park_doc/unpark_doc
+    docs: Vec<DocTab>,
+    /// index into `docs` of the shown document
+    active_doc: usize,
+    /// the active doc's "Untitled N" number (0 when it came from a
+    /// file); parked in DocTab, drawn in the doc tab strip
+    untitled: usize,
+    /// never-decreasing counter feeding `untitled` — titles stay unique
+    /// for the session even after Untitled docs are closed
+    untitled_count: usize,
     /// title text as last pushed to the viewport — avoids resending
     /// the same command every frame
     last_title: String,
@@ -505,6 +521,15 @@ pub struct SheetApp {
     default_face: Option<String>,
     /// pending result of the background system-font scan
     font_rx: Option<std::sync::mpsc::Receiver<FontScan>>,
+    /// Excel-style stats of the current selection, drawn right-aligned
+    /// in the status bar; only refreshed when `stats_key` changes
+    stats: SelStats,
+    /// (anchor, focus, sheet_rev) the cached `stats` were computed for
+    /// — None until the first refresh_stats call
+    stats_key: Option<(CellRef, CellRef, u64)>,
+    /// bumped wherever `self.sheet` is replaced or re-evaluated so the
+    /// stats cache notices value changes the selection key can't
+    sheet_rev: u64,
     find_open: bool,
     find_text: String,
     replace_text: String,
@@ -531,9 +556,10 @@ struct Clip {
 
 /// What to do after the user answers the unsaved-changes dialog.
 enum Confirm {
+    /// the window close button with unsaved work somewhere
     Exit,
-    New,
-    Open(PathBuf),
+    /// doc tab [x] on a dirty document (index into `docs`)
+    CloseDoc(usize),
 }
 
 /// A range mutation deferred by the huge-selection modal. Replaying it
@@ -625,8 +651,13 @@ impl Default for SheetApp {
             job_cancel: None,
             job_started: None,
             pending_big: None,
+            pending_opens: VecDeque::new(),
             tabs: vec![SheetTab::new("Sheet1")],
             active_tab: 0,
+            docs: vec![DocTab::default()],
+            active_doc: 0,
+            untitled: 1,
+            untitled_count: 1,
             last_title: String::new(),
             rename_idx: None,
             rename_buf: String::new(),
@@ -643,6 +674,9 @@ impl Default for SheetApp {
             font_faces: std::collections::HashSet::new(),
             default_face: None,
             font_rx: None,
+            stats: SelStats::default(),
+            stats_key: None,
+            sheet_rev: 0,
             find_open: false,
             find_text: String::new(),
             replace_text: String::new(),
@@ -1035,6 +1069,57 @@ impl SheetTab {
 impl Default for SheetTab {
     fn default() -> Self {
         Self::new("")
+    }
+}
+
+/// One open document. The ACTIVE doc's live state sits directly on
+/// SheetApp's flat fields; parked docs keep theirs here and swap in on
+/// `switch_doc` — the same pattern SheetTab uses for sheets, so no
+/// `self.doc()` rename is needed anywhere.
+struct DocTab {
+    sheet: Sheet,
+    undo: UndoStack,
+    col_widths: Vec<f32>,
+    /// this doc's sheet tabs (active slot is a placeholder, like the
+    /// doc itself)
+    tabs: Vec<SheetTab>,
+    active_tab: usize,
+    sel: CellRef,
+    sel_anchor: CellRef,
+    scroll: egui::Vec2,
+    last_sel: CellRef,
+    file_path: Option<PathBuf>,
+    dirty: bool,
+    bar_buf: String,
+    find_hits: Vec<CellRef>,
+    find_dirty: bool,
+    /// 1-based number for the "Untitled N" label when there's no file
+    untitled: usize,
+    /// the doc's own stats-cache revision (4c): parked per doc so the
+    /// (anchor, focus, rev) key can't alias across documents
+    sheet_rev: u64,
+}
+
+impl Default for DocTab {
+    fn default() -> Self {
+        Self {
+            sheet: Sheet::new(),
+            undo: UndoStack::new(),
+            col_widths: vec![COL_W; VISIBLE_COLS as usize],
+            tabs: vec![SheetTab::new("Sheet1")],
+            active_tab: 0,
+            sel: CellRef { col: 0, row: 0 },
+            sel_anchor: CellRef { col: 0, row: 0 },
+            scroll: egui::Vec2::ZERO,
+            last_sel: CellRef { col: 0, row: 0 },
+            file_path: None,
+            dirty: false,
+            bar_buf: String::new(),
+            find_hits: Vec::new(),
+            find_dirty: true,
+            untitled: 0,
+            sheet_rev: 0,
+        }
     }
 }
 
@@ -1627,10 +1712,17 @@ impl SheetApp {
                         self.select(t.sel.col, t.sel.row);
                         self.scroll = t.scroll;
                         self.last_sel = self.selected;
-                        self.sync_extern();
+                        // the worker already ran set_extern on this
+                        // sheet — only sync_extern's cheap resets are
+                        // still needed, not its O(cells) snapshot
+                        self.resize_row = None;
+                        self.sort_dialog = None;
+                        self.find_dirty = true;
+                        self.sheet_rev += 1;
                     }
                     if let Some(s) = done.sheet {
                         self.sheet = s;
+                        self.sheet_rev += 1;
                     }
                     if let Some(u) = done.undo {
                         self.undo = u;
@@ -2622,6 +2714,18 @@ impl SheetApp {
         self.sel_anchor != self.selected
     }
 
+    /// Recompute the cached status-bar selection stats when the
+    /// selection or the sheet revision changed — iterating occupied
+    /// cells, so cost scales with sheet size, not selection area.
+    fn refresh_stats(&mut self) {
+        let key = (self.sel_anchor, self.selected, self.sheet_rev);
+        if self.stats_key == Some(key) {
+            return;
+        }
+        self.stats = self.sheet.sel_stats(&[self.sel_range()]);
+        self.stats_key = Some(key);
+    }
+
     fn in_sel(&self, cr: CellRef) -> bool {
         let (c0, c1, r0, r1) = self.sel_range();
         cr.col >= c0 && cr.col <= c1 && cr.row >= r0 && cr.row <= r1
@@ -2875,16 +2979,25 @@ impl SheetApp {
             ctx.clone(),
             &format!("Loading {}…", path.display()),
             move |old_sheet, old_undo, _cancel| match load_any(&path) {
-                Ok(book) => JobDone {
-                    sheet: None,
-                    undo: Some(UndoStack::new()),
-                    status: format!("Loaded {}", path.display()),
-                    file_path: Some(path),
-                    dirty: Some(false),
-                    col_w: None,
-                    widths: None,
-                    book: Some(book),
-                },
+                Ok(mut book) => {
+                    // extern snapshot + recalc of sheet 0 is O(cells)
+                    // — do it here, off the UI thread
+                    if let Some((first, rest)) = book.split_first_mut() {
+                        let others: Vec<(&str, &Sheet)> =
+                            rest.iter().map(|(n, s, _)| (n.as_str(), s)).collect();
+                        first.1.set_extern(first.0.as_str(), &others);
+                    }
+                    JobDone {
+                        sheet: None,
+                        undo: Some(UndoStack::new()),
+                        status: format!("Loaded {}", path.display()),
+                        file_path: Some(path),
+                        dirty: Some(false),
+                        col_w: None,
+                        widths: None,
+                        book: Some(book),
+                    }
+                }
                 Err(e) => JobDone {
                     sheet: Some(old_sheet),
                     undo: Some(old_undo),
@@ -2907,10 +3020,305 @@ impl SheetApp {
         if self.editing {
             self.commit(ctx);
         }
+        if self.busy {
+            // committing the edit just queued a worker — swapping now
+            // would park the NEW tab and land the job's sheet on it
+            return;
+        }
         self.park_active();
         self.unpark(to);
         self.status = self.tabs[to].name.clone();
         self.sync_extern();
+    }
+
+    /// Per-doc title shown in the doc tab strip and the confirm
+    /// dialog: the file's name, or "Untitled N".
+    fn doc_title(&self, i: usize) -> String {
+        // a stale parked index can reach us via a pending
+        // Confirm::CloseDoc whose doc was closed by another path first
+        let (path, n) = if i == self.active_doc {
+            (&self.file_path, self.untitled)
+        } else if let Some(d) = self.docs.get(i) {
+            (&d.file_path, d.untitled)
+        } else {
+            return String::new();
+        };
+        path.as_ref()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| format!("Untitled {n}"))
+    }
+
+    fn doc_dirty(&self, i: usize) -> bool {
+        if i == self.active_doc {
+            self.dirty
+        } else {
+            self.docs.get(i).is_some_and(|d| d.dirty)
+        }
+    }
+
+    /// First parked document with unsaved changes — the window-close
+    /// flow prompts it after the active doc.
+    fn first_dirty_parked(&self) -> Option<usize> {
+        self.docs.iter().position(|d| d.dirty)
+    }
+
+    /// Drop half-finished interactions so they can't leak into another
+    /// document. The in-cell edit is DISCARDED, not committed: a commit
+    /// queues a worker whose result would land on whichever doc is
+    /// active when it finishes — that's exactly the cross-doc write
+    /// this reset prevents.
+    fn reset_doc_transients(&mut self) {
+        self.editing = false;
+        self.bar_focus = false;
+        self.sel_drag = false;
+        self.suppress_click = false;
+        self.fill_drag = None;
+        self.resize_col = None;
+        self.resize_row = None;
+        self.grid_menu = None;
+        self.hdr_drag = 0;
+        self.sb_drag = 0;
+        self.pending_big = None;
+        self.merge_confirm = None;
+        self.sort_dialog = None;
+        self.reveal_selection = false;
+        self.find_advance = false;
+        self.stats_key = None;
+    }
+
+    /// Snapshot the live doc fields into the active slot (which then
+    /// holds a complete DocTab).
+    fn park_doc(&mut self) {
+        self.docs[self.active_doc] = DocTab {
+            sheet: std::mem::replace(&mut self.sheet, Sheet::new()),
+            undo: std::mem::take(&mut self.undo),
+            col_widths: std::mem::take(&mut self.col_widths),
+            tabs: std::mem::take(&mut self.tabs),
+            active_tab: self.active_tab,
+            sel: self.selected,
+            sel_anchor: self.sel_anchor,
+            scroll: self.scroll,
+            last_sel: self.last_sel,
+            file_path: self.file_path.take(),
+            dirty: self.dirty,
+            bar_buf: std::mem::take(&mut self.bar_buf),
+            find_hits: std::mem::take(&mut self.find_hits),
+            find_dirty: self.find_dirty,
+            untitled: self.untitled,
+            sheet_rev: self.sheet_rev,
+        };
+    }
+
+    /// Move a parked doc's state into the live fields, leaving a
+    /// default placeholder in the slot. No sync_extern: a parked doc is
+    /// self-consistent (its extern map was synced before parking).
+    fn unpark_doc(&mut self, to: usize) {
+        let d = std::mem::replace(&mut self.docs[to], DocTab::default());
+        self.sheet = d.sheet;
+        self.undo = d.undo;
+        self.col_widths = d.col_widths;
+        self.tabs = d.tabs;
+        self.active_tab = d.active_tab;
+        self.selected = d.sel;
+        self.sel_anchor = d.sel_anchor;
+        self.scroll = d.scroll;
+        self.last_sel = d.last_sel;
+        self.file_path = d.file_path;
+        self.dirty = d.dirty;
+        self.bar_buf = d.bar_buf;
+        self.find_hits = d.find_hits;
+        self.find_dirty = d.find_dirty;
+        self.untitled = d.untitled;
+        self.sheet_rev = d.sheet_rev;
+        self.active_doc = to;
+    }
+
+    /// Show document `to`. Blocked while busy: a worker's JobDone
+    /// always lands on the LIVE fields, and switching mid-job would
+    /// apply it to the wrong doc.
+    fn switch_doc(&mut self, to: usize) {
+        if to == self.active_doc || self.busy || to >= self.docs.len() {
+            return;
+        }
+        self.reset_doc_transients();
+        self.park_doc();
+        self.unpark_doc(to);
+        self.status = self.doc_title(to);
+    }
+
+    /// Ctrl+Tab / Ctrl+Shift+Tab cycling.
+    fn cycle_doc(&mut self, fwd: bool) {
+        if self.busy || self.docs.len() <= 1 {
+            return;
+        }
+        let n = self.docs.len() as isize;
+        let to = if fwd {
+            (self.active_doc as isize + 1).rem_euclid(n)
+        } else {
+            (self.active_doc as isize - 1).rem_euclid(n)
+        };
+        self.switch_doc(to as usize);
+    }
+
+    /// Ctrl+PgDn/PgUp and Ctrl+` cycling within the active doc.
+    fn cycle_tab(&mut self, ctx: &egui::Context, fwd: bool) {
+        if self.busy || self.tabs.len() <= 1 {
+            return;
+        }
+        let n = self.tabs.len() as isize;
+        let to = if fwd {
+            (self.active_tab as isize + 1).rem_euclid(n)
+        } else {
+            (self.active_tab as isize - 1).rem_euclid(n)
+        };
+        self.switch_tab(ctx, to as usize);
+    }
+
+    /// [x] on doc tab `i`. A dirty doc prompts first — switching to it
+    /// when it's parked so the save/discard dialog always acts on the
+    /// active doc's flat fields (like Confirm::Exit does).
+    fn close_doc(&mut self, i: usize) {
+        if self.busy || i >= self.docs.len() {
+            return;
+        }
+        if self.doc_dirty(i) {
+            if i != self.active_doc {
+                self.switch_doc(i);
+            }
+            self.confirm = Some(Confirm::CloseDoc(self.active_doc));
+            return;
+        }
+        self.close_doc_now(i);
+    }
+
+    /// Close doc `i` unconditionally. The last doc is replaced by a
+    /// fresh Untitled so `docs` is never empty (invariant for the
+    /// park/unpark swap). Closing a PARKED doc leaves the live fields
+    /// alone — only the active index is adjusted; unparking over a
+    /// live doc would silently destroy its state.
+    fn close_doc_now(&mut self, i: usize) {
+        if self.busy || i >= self.docs.len() {
+            // the stale index case: a Confirm::CloseDoc answer can
+            // arrive after another doc closed and shifted the list
+            return;
+        }
+        self.reset_doc_transients();
+        let name = self.doc_title(i);
+        if i == self.active_doc {
+            // park first so the slot holds a complete DocTab, then drop it
+            self.park_doc();
+        }
+        self.docs.remove(i);
+        if self.docs.is_empty() {
+            self.untitled_count += 1;
+            let mut fresh = DocTab::default();
+            fresh.untitled = self.untitled_count;
+            self.docs.push(fresh);
+        }
+        if i == self.active_doc {
+            // activate the neighbour that shifted into this slot
+            let to = i.min(self.docs.len() - 1);
+            self.unpark_doc(to);
+        } else if i < self.active_doc {
+            self.active_doc -= 1;
+        }
+        self.status = format!("Closed {name}");
+    }
+
+    /// File→New: park the current document and open a fresh Untitled
+    /// doc tab — the old one stays open, so no save prompt is needed.
+    fn new_doc(&mut self) {
+        if self.busy {
+            return;
+        }
+        self.reset_doc_transients();
+        self.park_doc();
+        self.untitled_count += 1;
+        let mut d = DocTab::default();
+        d.untitled = self.untitled_count;
+        self.docs.push(d);
+        self.unpark_doc(self.docs.len() - 1);
+        self.status = "New document".into();
+    }
+
+    /// Open `path` in a new doc tab — except when the current doc is
+    /// the pristine empty Untitled (Excel's behavior of reusing the
+    /// blank window), or when the file is already open (its tab just
+    /// gets focused). A pick during a running job queues so rapid
+    /// opens happen one after another instead of being dropped.
+    fn open_doc(&mut self, ctx: &egui::Context, path: PathBuf) {
+        if self.busy {
+            if !self.pending_opens.contains(&path) {
+                self.pending_opens.push_back(path.clone());
+            }
+            // name the file just queued + the total — not the previous
+            // status again (that grew "… queued (1) queued (2)")
+            self.status = format!(
+                "{} queued ({} in queue)",
+                path.display(),
+                self.pending_opens.len()
+            );
+            return;
+        }
+        // already open in a tab — focus it, don't load a second copy.
+        // Queued picks reach this through drain once the job lands,
+        // which is also what makes a "re-open while busy" switch work.
+        // The live doc's path is self.file_path (its docs slot is a
+        // placeholder); parked docs keep theirs.
+        if self.file_path.as_deref() == Some(path.as_path()) {
+            self.pending_opens.retain(|p| p != &path);
+            self.status = format!("{} already open", self.doc_title(self.active_doc));
+            return;
+        }
+        if let Some(i) = self
+            .docs
+            .iter()
+            .position(|d| d.file_path.as_deref() == Some(path.as_path()))
+        {
+            self.pending_opens.retain(|p| p != &path);
+            self.switch_doc(i); // i != active_doc: parked slot has the path
+            return;
+        }
+        let pristine = self.file_path.is_none()
+            && !self.dirty
+            && self.sheet.iter_cells().next().is_none()
+            && self.docs.len() == 1;
+        if !pristine {
+            self.new_doc();
+            if self.busy {
+                // new_doc refused (shouldn't happen — we checked above)
+                return;
+            }
+        }
+        self.open_file(ctx, path);
+    }
+
+    /// Pop one queued open now that the last job has landed — opening
+    /// re-busies the app, so the rest of the queue drains one per
+    /// completion.
+    fn drain_pending_open(&mut self, ctx: &egui::Context) {
+        if !self.busy {
+            if let Some(path) = self.pending_opens.pop_front() {
+                self.open_doc(ctx, path);
+            }
+        }
+    }
+
+    /// Abandon the running job: the receiver drops so the worker's
+    /// result send fails and lands nowhere. Flag-aware loops still get
+    /// the abort flag (they exit early, saving CPU); uninterruptible
+    /// work like file loads finishes detached and is discarded.
+    fn detach_job(&mut self) {
+        if let Some(c) = &self.job_cancel {
+            c.store(true, Ordering::Relaxed);
+        }
+        self.job_rx = None;
+        self.job_cancel = None;
+        self.job_started = None;
+        self.busy = false;
+        self.find_advance = false;
     }
 
     /// Move the live sheet state into the active tab's slot, keeping
@@ -2936,6 +3344,7 @@ impl SheetApp {
         self.sheet = t.sheet;
         self.undo = t.undo;
         self.col_widths = t.col_widths;
+        self.sheet_rev += 1;
         self.active_tab = to;
         self.select(t.sel.col, t.sel.row);
         self.scroll = t.scroll;
@@ -2958,6 +3367,7 @@ impl SheetApp {
             .map(|(_, t)| (t.name.as_str(), &t.sheet))
             .collect();
         self.sheet.set_extern(&self_name, &others);
+        self.sheet_rev += 1;
     }
 
     /// Remove tab `i` (never the last one). Formulas referencing it
@@ -2968,6 +3378,11 @@ impl SheetApp {
         }
         if self.editing {
             self.commit(ctx);
+        }
+        if self.busy {
+            // the commit's worker is in flight — its JobDone must land
+            // on the live fields before the tab list is reshuffled
+            return;
         }
         // park so every sheet (incl. the live one) sits in `tabs`
         self.park_active();
@@ -3033,22 +3448,6 @@ impl SheetApp {
         self.tabs.push(SheetTab::new(name));
         self.switch_tab(ctx, self.tabs.len() - 1);
         self.dirty = true;
-    }
-
-    /// Blank document: fresh sheet, history, path and column widths.
-    fn new_sheet(&mut self) {
-        self.editing = false;
-        self.sheet = Sheet::new();
-        self.undo = UndoStack::new();
-        self.file_path = None;
-        self.col_widths = vec![COL_W; VISIBLE_COLS as usize];
-        self.tabs = vec![SheetTab::new("Sheet1")];
-        self.active_tab = 0;
-        self.clip = None;
-        self.select(0, 0);
-        self.dirty = false;
-        self.sync_extern();
-        self.status = "New sheet".into();
     }
 
     /// Save to the current path, or prompt for one. Returns true when the
@@ -3131,21 +3530,19 @@ impl eframe::App for SheetApp {
             s.text_styles
                 .insert(egui::TextStyle::Monospace, egui::FontId::monospace(UI_SZ));
         });
-        // window title: file name, `*` on unsaved changes
+        // window title: doc name (file or "Untitled N"), `*` on dirty
         let title = format!(
             "{}{} — RustSheet",
             if self.dirty { "*" } else { "" },
-            self.file_path
-                .as_ref()
-                .and_then(|p| p.file_name())
-                .and_then(|n| n.to_str())
-                .unwrap_or("Sheet")
+            self.doc_title(self.active_doc)
         );
         if title != self.last_title {
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
             self.last_title = title;
         }
         self.poll_job(ctx);
+        // files picked while a job ran open now, one per completion
+        self.drain_pending_open(ctx);
         // merge faces discovered by the background font scan
         if let Some(rx) = &self.font_rx {
             match rx.try_recv() {
@@ -3158,16 +3555,52 @@ impl eframe::App for SheetApp {
             }
         }
 
-        // intercept the window close button when there are unsaved changes
+        // intercept the window close button when any document has
+        // unsaved changes — parked dirty docs get switched in one at a
+        // time so the dialog can save/discard them like the active one
         if ctx.input(|i| i.viewport().close_requested()) {
-            if self.dirty && self.confirm.is_none() {
+            let dirty_elsewhere = !self.busy && self.first_dirty_parked().is_some();
+            if (self.dirty || dirty_elsewhere) && self.confirm.is_none() {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-                self.confirm = Some(Confirm::Exit);
+                if !self.dirty {
+                    if let Some(i) = self.first_dirty_parked() {
+                        self.switch_doc(i);
+                    }
+                }
+                if self.dirty {
+                    self.confirm = Some(Confirm::Exit);
+                }
             }
         }
         // ---- global keys ----
         let ctrl = ctx.input(|i| i.modifiers.ctrl);
         let shift = ctx.input(|i| i.modifiers.shift);
+        // consumed BEFORE any widget is created: a focused TextEdit or
+        // scroll region would otherwise eat these. Ctrl+Tab cycles
+        // documents, Ctrl+PgDn/PgUp and Ctrl+` cycle the doc's sheets
+        // (` is the laptop-friendly alias for keyboards without PgUp).
+        if ctx.input_mut(|i| {
+            i.consume_key(
+                egui::Modifiers {
+                    ctrl: true,
+                    shift: true,
+                    ..egui::Modifiers::NONE
+                },
+                egui::Key::Tab,
+            )
+        }) {
+            self.cycle_doc(false);
+        } else if ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::Tab)) {
+            self.cycle_doc(true);
+        }
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::PageDown)) {
+            self.cycle_tab(ctx, true);
+        } else if ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::PageUp)) {
+            self.cycle_tab(ctx, false);
+        }
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::Backtick)) {
+            self.cycle_tab(ctx, !shift);
+        }
         if self.sort_dialog.is_some()
             && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
         {
@@ -3219,29 +3652,8 @@ impl eframe::App for SheetApp {
         // ---- toolbar ----
         egui::TopBottomPanel::top("menu").show(ctx, |ui| {
             ui.horizontal(|ui| {
-                // page-with-plus icon, painted like the other toolbar glyphs
-                let new_btn = ui
-                    .add_sized([26.0, 26.0], egui::Button::new(""))
-                    .on_hover_text("New empty sheet");
-                let c = new_btn.rect.center();
-                let stroke = egui::Stroke::new(1.5, ui.visuals().text_color());
-                let p = ui.painter();
-                p.rect_stroke(
-                    egui::Rect::from_center_size(c - egui::vec2(0.0, 1.0), egui::vec2(13.0, 17.0)),
-                    1.0,
-                    stroke,
-                    egui::StrokeKind::Inside,
-                );
-                let green = egui::Stroke::new(2.0, egui::Color32::from_rgb(33, 115, 70));
-                p.line_segment([c - egui::vec2(4.0, 0.0), c + egui::vec2(4.0, 0.0)], green);
-                p.line_segment([c - egui::vec2(0.0, 4.0), c + egui::vec2(0.0, 4.0)], green);
-                if new_btn.clicked() {
-                    if self.dirty {
-                        self.confirm = Some(Confirm::New);
-                    } else {
-                        self.new_sheet();
-                    }
-                }
+                // New-doc lives on the doc strip's "+" — no toolbar
+                // button here
                 if ui
                     .add(egui::Button::image(
                         egui::Image::new(egui::include_image!("../assets/open.png"))
@@ -3254,11 +3666,7 @@ impl eframe::App for SheetApp {
                         .add_filter("Spreadsheet", &["csv", "xlsx"])
                         .pick_file()
                     {
-                        if self.dirty {
-                            self.confirm = Some(Confirm::Open(p));
-                        } else {
-                            self.open_file(ctx, p);
-                        }
+                        self.open_doc(ctx, p);
                     }
                 }
                 if ui
@@ -3691,6 +4099,65 @@ impl eframe::App for SheetApp {
             });
         });
 
+        // ---- document tabs (top panels stack in declaration order,
+        // so this lands directly under the menu toolbar). Hidden for
+        // a single doc — one Untitled is just "the window", and a lone
+        // × would only reset it to Untitled N+1 anyway. ----
+        if self.docs.len() > 1 {
+            egui::TopBottomPanel::top("docs").show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    // clicks are applied AFTER the loop: mutating `docs`
+                    // mid-iteration (close_doc removes an entry) would
+                    // leave the fixed range visiting dead indices
+                    let mut switch = None;
+                    let mut close = None;
+                    let mut new = false;
+                    for i in 0..self.docs.len() {
+                        let title = self.doc_title(i);
+                        let label = if self.doc_dirty(i) {
+                            format!("{title} *")
+                        } else {
+                            title
+                        };
+                        let r = ui.selectable_label(i == self.active_doc, label);
+                        if r.clicked() {
+                            switch = Some(i);
+                        }
+                        r.context_menu(|ui| {
+                            if ui.button("Close").clicked() {
+                                close = Some(i);
+                                ui.close_menu();
+                            }
+                        });
+                    }
+                    if ui.button("+").on_hover_text("New document").clicked() {
+                        new = true;
+                    }
+                    // one × at the right edge closes the ACTIVE doc —
+                    // per-tab icons crowded the strip and suggested any
+                    // doc could be closed by clicking next to its name
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add(egui::Button::new("×").frame(false))
+                            .on_hover_text("Close document")
+                            .clicked()
+                        {
+                            close = Some(self.active_doc);
+                        }
+                    });
+                    if let Some(i) = switch {
+                        self.switch_doc(i);
+                    }
+                    if let Some(i) = close {
+                        self.close_doc(i);
+                    }
+                    if new {
+                        self.new_doc();
+                    }
+                });
+            });
+        }
+
         // ---- formula bar ----
         egui::TopBottomPanel::top("bar").show(ctx, |ui| {
             ui.horizontal(|ui| {
@@ -3787,6 +4254,7 @@ impl eframe::App for SheetApp {
         });
 
         // ---- status ----
+        self.refresh_stats();
         egui::TopBottomPanel::bottom("status").show(ctx, |ui| {
             ui.horizontal(|ui| {
                 ui.monospace({
@@ -3803,41 +4271,29 @@ impl eframe::App for SheetApp {
                     Value::Empty => String::new(),
                     _ => v.display_fmt(self.sheet.style(&self.selected)),
                 });
-                // range stats, like Excel's status bar; a huge range
-                // (whole column) only reports its size
-                if self.is_range() {
-                    let (c0, c1, r0, r1) = self.sel_range();
-                    let total = (c1 - c0 + 1) as u64 * (r1 - r0 + 1) as u64;
-                    ui.separator();
-                    if total <= 20_000 {
-                        let mut cnt = 0u64;
-                        let mut sum = 0.0f64;
-                        let mut has_num = false;
-                        for row in r0..=r1 {
-                            for col in c0..=c1 {
-                                let v = self.sheet.value(&CellRef { col, row });
-                                if !matches!(v, Value::Empty) {
-                                    cnt += 1;
-                                }
-                                if let Some(n) = v.as_num() {
-                                    sum += n;
-                                    has_num = true;
-                                }
-                            }
-                        }
-                        ui.monospace(format!("Count: {cnt}"));
-                        if has_num {
-                            ui.monospace(format!("Sum: {}", rustsheet::model::fmt_num(sum)));
-                        }
-                    } else {
-                        ui.monospace(format!("{total} cells"));
-                    }
-                }
                 ui.separator();
                 if self.busy {
                     ui.add(egui::Spinner::new().size(14.0));
                 }
                 ui.label(&self.status);
+                // Excel-style selection stats pinned right: shown when
+                // the selection holds >=1 non-empty cell (a single cell
+                // too); text-only selections show Count alone, Sum/Avg
+                // appear only with numbers/dates
+                let st = self.stats;
+                if st.count > 0 {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if st.nums > 0 {
+                            ui.monospace(format!("Sum: {}", rustsheet::model::fmt_num(st.sum)));
+                            ui.separator();
+                        }
+                        ui.monospace(format!("Count: {}", st.count));
+                        if st.nums > 0 {
+                            ui.separator();
+                            ui.monospace(format!("Avg: {}", rustsheet::model::fmt_num(st.avg())));
+                        }
+                    });
+                }
             });
         });
 
@@ -5178,14 +5634,16 @@ impl eframe::App for SheetApp {
                     ui.add_space(8.0);
                     ui.label(egui::RichText::new("Recent changes").strong());
                     for line in [
-                        "Cell borders: Borders dropdown with All,",
-                        "Outside, Thick outside, Bottom and None;",
-                        "thin/medium/thick edges round-trip via .xlsx",
-                        "Merge & Center: merge a selection into one",
-                        "centered cell; covered content is stashed,",
-                        "not lost — unmerge or undo restores it.",
-                        "Merges shift and resize on row/col edits",
-                        "and round-trip through .xlsx mergeCell",
+                        "Document tabs: open several workbooks at once",
+                        "with File > New / Open; the strip under the",
+                        "status bar shows name + dirty '*', [x] closes",
+                        "(prompts on unsaved). Ctrl+Tab cycles docs,",
+                        "Ctrl+PgUp/PgDn or Ctrl+` cycles sheets",
+                        "Status-bar selection stats: Avg/Count/Sum of",
+                        "the selection, right-aligned like Excel —",
+                        "numbers+dates feed Sum/Avg, all non-empty",
+                        "cells count; merge members aren't double-",
+                        "counted and whole columns stay instant",
                     ] {
                         ui.label(format!("• {line}"));
                     }
@@ -5226,9 +5684,12 @@ impl eframe::App for SheetApp {
                                 ui.add(egui::Spinner::new().size(14.0));
                                 ui.label(&self.status);
                                 if ui.button("Cancel").clicked() {
-                                    if let Some(c) = &self.job_cancel {
-                                        c.store(true, Ordering::Relaxed);
-                                    }
+                                    // detach + flag: the result is
+                                    // discarded even if the worker's
+                                    // loop can't bail out mid-way
+                                    // (file loads never poll the flag)
+                                    self.detach_job();
+                                    self.status = "Cancelled".into();
                                 }
                             });
                         });
@@ -5276,13 +5737,21 @@ impl eframe::App for SheetApp {
         if self.confirm.is_some() {
             // popup Areas render above the modal window — close them
             ctx.memory_mut(|m| m.close_popup());
+            // name the document the prompt is about — with several docs
+            // open "the document" is ambiguous
+            let what = match &self.confirm {
+                Some(Confirm::CloseDoc(i)) => format!("\"{}\"", self.doc_title(*i)),
+                _ => format!("\"{}\"", self.doc_title(self.active_doc)),
+            };
             let mut answer: Option<Option<bool>> = None; // Some(true)=save, Some(false)=discard, None=cancel
             egui::Window::new("Unsaved changes")
                 .collapsible(false)
                 .resizable(false)
                 .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
                 .show(ctx, |ui| {
-                    ui.label("The document has unsaved changes. Save before continuing?");
+                    ui.label(format!(
+                        "{what} has unsaved changes. Save before continuing?"
+                    ));
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
                         if ui.button("Save").clicked() {
@@ -5306,32 +5775,27 @@ impl eframe::App for SheetApp {
                         }
                         Some(false) => {
                             // Close re-triggers close_requested next frame;
-                            // clear dirty so it isn't cancelled again
+                            // clear dirty so it isn't cancelled again. If a
+                            // PARKED doc is still dirty the close handler
+                            // switches to it and prompts once more.
                             self.dirty = false;
                             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                         }
                         None => {}
                     },
-                    Some(Confirm::New) => match save {
+                    Some(Confirm::CloseDoc(i)) => match save {
                         Some(true) => {
+                            // the user may have switched docs while the
+                            // dialog was open — save acts on the live doc
+                            if i != self.active_doc {
+                                self.switch_doc(i);
+                            }
                             if self.save_current() {
-                                self.new_sheet();
+                                self.close_doc_now(i);
                             }
                         }
                         Some(false) => {
-                            self.new_sheet();
-                        }
-                        None => {}
-                    },
-                    Some(Confirm::Open(p)) => match save {
-                        Some(true) => {
-                            if self.save_current() {
-                                self.open_file(ctx, p);
-                            }
-                        }
-                        Some(false) => {
-                            self.dirty = false;
-                            self.open_file(ctx, p);
+                            self.close_doc_now(i);
                         }
                         None => {}
                     },
@@ -5593,9 +6057,213 @@ mod find_tests {
         app.switch_tab(&ctx, 0);
         app.refresh_find();
         assert_eq!(app.find_hits.len(), 1);
-        app.new_sheet();
+        app.new_doc();
         app.refresh_find();
         assert!(app.find_hits.is_empty());
+    }
+
+    #[test]
+    fn doc_switch_parks_and_restores_state() {
+        let mut app = SheetApp::default();
+        app.sheet.set_raw(&CellRef { col: 0, row: 0 }, "doc0");
+        app.select(3, 4);
+        app.dirty = true;
+        app.new_doc();
+        // fresh doc: blank sheet, own selection, unique Untitled title
+        assert_eq!(app.docs.len(), 2);
+        assert_eq!(app.active_doc, 1);
+        assert_eq!(app.untitled, 2);
+        assert_eq!(app.doc_title(1), "Untitled 2");
+        assert!(app.sheet.iter_cells().next().is_none());
+        assert!(!app.dirty);
+        // parked doc kept its content, selection and dirty flag
+        assert_eq!(app.docs[0].sheet.raw(&CellRef { col: 0, row: 0 }), "doc0");
+        assert_eq!(app.docs[0].sel, CellRef { col: 3, row: 4 });
+        assert!(app.docs[0].dirty);
+        assert_eq!(app.doc_title(0), "Untitled 1");
+        // switch back restores everything
+        app.switch_doc(0);
+        assert_eq!(app.sheet.raw(&CellRef { col: 0, row: 0 }), "doc0");
+        assert_eq!(app.selected, CellRef { col: 3, row: 4 });
+        assert!(app.dirty);
+        assert_eq!(app.untitled, 1);
+        // and the new doc parked cleanly
+        app.switch_doc(1);
+        assert!(app.sheet.iter_cells().next().is_none());
+        assert!(!app.dirty);
+    }
+
+    #[test]
+    fn doc_switch_rejects_same_out_of_bounds_and_busy() {
+        let mut app = SheetApp::default();
+        app.new_doc();
+        app.new_doc();
+        assert_eq!(app.active_doc, 2);
+        app.switch_doc(2); // same doc — no-op
+        assert_eq!(app.active_doc, 2);
+        app.switch_doc(9); // out of bounds — no-op
+        assert_eq!(app.active_doc, 2);
+        app.busy = true;
+        app.switch_doc(0); // a worker's result must land on its doc
+        assert_eq!(app.active_doc, 2);
+        app.busy = false;
+        app.cycle_doc(false); // backward one
+        assert_eq!(app.active_doc, 1);
+        app.cycle_doc(true); // forward again
+        assert_eq!(app.active_doc, 2);
+        app.cycle_doc(true); // forward wraps to the first doc
+        assert_eq!(app.active_doc, 0);
+        app.cycle_doc(false); // backward wraps to the last
+        assert_eq!(app.active_doc, 2);
+    }
+
+    #[test]
+    fn close_doc_index_adjust_and_last_doc_reset() {
+        let mut app = SheetApp::default();
+        app.sheet.set_raw(&CellRef { col: 0, row: 0 }, "keep");
+        app.new_doc();
+        app.new_doc();
+        // closing a parked doc before the active one shifts the index;
+        // "keep" lived in slot 0 so it's the one that goes away, while
+        // the live doc (Untitled 3) stays put
+        app.close_doc(0);
+        assert_eq!(app.docs.len(), 2);
+        assert_eq!(app.active_doc, 1);
+        assert!(app.sheet.iter_cells().next().is_none());
+        // closing the active doc activates the next one
+        app.switch_doc(0);
+        app.close_doc(0);
+        assert_eq!(app.active_doc, 0);
+        assert_eq!(app.docs.len(), 1);
+        // closing the last doc leaves a fresh Untitled, never empty
+        app.close_doc(0);
+        assert_eq!(app.docs.len(), 1);
+        assert_eq!(app.active_doc, 0);
+        assert!(app.sheet.iter_cells().next().is_none());
+        assert!(app.doc_title(0).starts_with("Untitled"));
+        // dirty docs prompt instead of closing outright
+        app.dirty = true;
+        app.close_doc(0);
+        assert!(matches!(app.confirm, Some(Confirm::CloseDoc(0))));
+        assert_eq!(app.docs.len(), 1); // still there until the answer
+    }
+
+    #[test]
+    fn close_parked_doc_keeps_live_doc_untouched() {
+        let mut app = SheetApp::default();
+        app.new_doc();
+        // the live doc carries content + a path, like a just-opened file
+        app.sheet.set_raw(&CellRef { col: 0, row: 0 }, "live");
+        app.file_path = Some(std::path::PathBuf::from("sheet1.csv"));
+        assert_eq!(app.active_doc, 1);
+        // closing the parked Untitled before it must not clobber the
+        // live doc — the old code unparked the neighbour over it
+        app.close_doc(0);
+        assert_eq!(app.docs.len(), 1);
+        assert_eq!(app.active_doc, 0);
+        assert_eq!(app.sheet.raw(&CellRef { col: 0, row: 0 }), "live");
+        assert_eq!(app.doc_title(0), "sheet1.csv");
+        // a stale close index (e.g. a pending Confirm answer after
+        // another close) is ignored instead of panicking
+        app.close_doc_now(9);
+        assert_eq!(app.docs.len(), 1);
+        assert_eq!(app.sheet.raw(&CellRef { col: 0, row: 0 }), "live");
+    }
+
+    #[test]
+    fn open_during_job_queues_and_drains_one_at_a_time() {
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::default();
+        app.busy = true; // simulate a running load
+        app.open_doc(&ctx, PathBuf::from("a.csv"));
+        app.open_doc(&ctx, PathBuf::from("b.csv"));
+        assert_eq!(app.pending_opens.len(), 2);
+        // when the job lands the first queued file starts loading —
+        // the rest wait for its completion in turn
+        app.busy = false;
+        app.drain_pending_open(&ctx);
+        assert!(app.busy); // open_file's worker started synchronously
+        assert_eq!(app.pending_opens.len(), 1);
+        app.drain_pending_open(&ctx); // still busy — nothing pops
+        assert_eq!(app.pending_opens.len(), 1);
+        finish_job(&mut app, &ctx); // a.csv missing -> error lands
+        app.drain_pending_open(&ctx);
+        assert!(app.busy); // b.csv's turn
+        assert!(app.pending_opens.is_empty());
+        finish_job(&mut app, &ctx);
+        assert!(!app.busy);
+    }
+
+    #[test]
+    fn open_already_open_file_focuses_tab_instead_of_reloading() {
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::default();
+        // doc 0 = a.csv parked, doc 1 = live Untitled
+        app.file_path = Some(PathBuf::from("a.csv"));
+        app.new_doc();
+        assert_eq!(app.active_doc, 1);
+        // re-opening it focuses the tab — no second copy, no worker
+        app.open_doc(&ctx, PathBuf::from("a.csv"));
+        assert_eq!(app.active_doc, 0);
+        assert_eq!(app.docs.len(), 2);
+        assert!(!app.busy);
+        // repeat picks while busy queue once
+        app.busy = true;
+        app.open_doc(&ctx, PathBuf::from("b.csv"));
+        app.open_doc(&ctx, PathBuf::from("b.csv"));
+        assert_eq!(app.pending_opens.len(), 1);
+        app.open_doc(&ctx, PathBuf::from("a.csv"));
+        assert_eq!(app.pending_opens.len(), 2);
+        app.busy = false;
+        app.drain_pending_open(&ctx); // b.csv -> worker
+        assert!(app.busy);
+        finish_job(&mut app, &ctx); // missing file -> error lands
+        app.drain_pending_open(&ctx); // a.csv -> focuses doc 0, no job
+        assert!(!app.busy);
+        assert_eq!(app.active_doc, 0);
+        assert!(app.pending_opens.is_empty());
+    }
+
+    #[test]
+    fn cancel_detaches_job_and_discards_result() {
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::default();
+        app.open_file(&ctx, PathBuf::from("missing.csv"));
+        assert!(app.busy);
+        app.detach_job();
+        assert!(!app.busy);
+        assert!(app.job_rx.is_none());
+        // the detached worker's late result has nowhere to land
+        app.poll_job(&ctx);
+        assert!(!app.busy);
+        assert!(app.file_path.is_none());
+    }
+
+    #[test]
+    fn doc_switch_resets_transients_but_keeps_clip() {
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::default();
+        app.new_doc();
+        app.editing = true;
+        app.edit_buf = "half-typed".into();
+        app.sel_drag = true;
+        app.grid_menu = Some((egui::pos2(1.0, 2.0), 0, false));
+        app.pending_big = Some(BigOp::ClearFmt);
+        app.clip = Some(Clip {
+            range: (0, 0, 0, 0),
+            text: "x".into(),
+            styles: vec![vec![None]],
+            cut: false,
+        });
+        app.switch_doc(0);
+        // half-finished interactions must not leak across documents
+        assert!(!app.editing);
+        assert!(!app.sel_drag);
+        assert!(app.grid_menu.is_none());
+        assert!(app.pending_big.is_none());
+        // the clipboard stays app-global — paste works across docs
+        assert!(app.clip.is_some());
+        let _ = ctx; // switch_doc doesn't need it; kept for the pattern
     }
 }
 

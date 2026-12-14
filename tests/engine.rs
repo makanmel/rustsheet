@@ -1422,3 +1422,74 @@ fn covered_cells_keep_style_and_block_of_their_own() {
     sh.unmerge(&r("A1"));
     assert_eq!(sh.raw(&r("B1")), "x");
 }
+
+#[test]
+fn sel_stats_excel_semantics() {
+    let mut sh = Sheet::new();
+    sh.set_raw(&r("A1"), "10");
+    sh.set_raw(&r("A2"), "hello");
+    sh.set_raw(&r("A3"), "=A1*2");
+    sh.set_raw(&r("A4"), "2026-12-03");
+    sh.set_raw(&r("A5"), "TRUE"); // bool: Count only, like Excel's SUM
+    sh.set_raw(&r("B1"), "30");
+    let st = sh.sel_stats(&[(0, 0, 0, 4)]);
+    assert_eq!(st.count, 5); // every non-empty cell
+    // numbers + dates feed Sum/Avg; text and bools don't
+    assert_eq!(st.nums, 3);
+    let date_serial = match sh.value(&r("A4")) {
+        Value::Date(d) => *d as f64,
+        v => panic!("expected date, got {}", v.display()),
+    };
+    assert_eq!(st.sum, 10.0 + 20.0 + date_serial);
+    assert_eq!(st.avg(), st.sum / st.nums as f64);
+    // a selection over only text counts but sums nothing
+    let st = sh.sel_stats(&[(0, 0, 1, 1)]);
+    assert_eq!(st.count, 1);
+    assert_eq!(st.nums, 0);
+    // empty selection / empty rects -> zeros
+    assert_eq!(sh.sel_stats(&[(5, 9, 5, 9)]).count, 0);
+    assert_eq!(sh.sel_stats(&[]).count, 0);
+}
+
+#[test]
+fn sel_stats_skips_covered_merge_cells() {
+    let mut sh = Sheet::new();
+    sh.set_raw(&r("A1"), "1");
+    sh.set_raw(&r("B1"), "2");
+    sh.set_raw(&r("A2"), "3");
+    sh.set_raw(&r("B2"), "4");
+    sh.merge(0, 1, 0, 1).unwrap();
+    // only the anchor reports; covered members can't double-count
+    let st = sh.sel_stats(&[(0, 1, 0, 1)]);
+    assert_eq!(st.count, 1);
+    assert_eq!(st.sum, 1.0);
+    // content written under a merge stays hidden from stats too
+    sh.set_raw(&r("B2"), "9");
+    let st = sh.sel_stats(&[(0, 1, 0, 1)]);
+    assert_eq!(st.count, 1);
+    assert_eq!(st.sum, 1.0);
+    // unmerge restores the covered cells' contribution — the stash
+    // wins over content written while covered (engine semantics)
+    sh.unmerge(&r("A1"));
+    let st = sh.sel_stats(&[(0, 1, 0, 1)]);
+    assert_eq!(st.count, 4);
+    assert_eq!(st.sum, 1.0 + 2.0 + 3.0 + 4.0);
+}
+
+#[test]
+fn sel_stats_multi_rect_dedupes_and_bulk_falls_back_to_raw() {
+    let mut sh = Sheet::new();
+    sh.set_raw_bulk(&r("A1"), "7");
+    sh.set_raw_bulk(&r("A2"), "x");
+    // pre-finish_bulk the cached value is still Empty — raw text
+    // gets interpreted with the typing rules instead
+    let st = sh.sel_stats(&[(0, 0, 0, 1)]);
+    assert_eq!(st.count, 2);
+    assert_eq!(st.nums, 1);
+    assert_eq!(st.sum, 7.0);
+    sh.finish_bulk();
+    // overlapping rects can't double-count a cell
+    let st = sh.sel_stats(&[(0, 0, 0, 1), (0, 1, 0, 0)]);
+    assert_eq!(st.count, 2);
+    assert_eq!(st.sum, 7.0);
+}

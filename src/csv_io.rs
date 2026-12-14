@@ -57,14 +57,9 @@ pub fn export_computed_string(sheet: &Sheet) -> String {
 /// allocate. Delimiters are ASCII so byte scanning stays UTF-8 safe.
 pub fn load_string(csv: &str) -> Result<Sheet, String> {
     let mut sheet = Sheet::new();
-    // Strip CR once (memcpy-fast) so \r\n and stray \r behave like before.
-    let cleaned;
-    let csv = if csv.contains('\r') {
-        cleaned = csv.replace('\r', "");
-        cleaned.as_str()
-    } else {
-        csv
-    };
+    // \r is ignored wherever it appears (previously the whole input was
+    // copied once to strip it) — quoted fields skip it char by char,
+    // unquoted fields borrow the slice or rebuild it without \r.
     let b = csv.as_bytes();
     let n = b.len();
     let mut i = 0usize;
@@ -74,6 +69,8 @@ pub fn load_string(csv: &str) -> Result<Sheet, String> {
 
     while i < n {
         let f: &str;
+        // scratch for the rare unquoted field containing a mid-field \r
+        let owned;
         if b[i] == b'"' {
             // quoted field: unescape "" -> " into `field`
             i += 1;
@@ -89,6 +86,9 @@ pub fn load_string(csv: &str) -> Result<Sheet, String> {
                             i += 1;
                             break;
                         }
+                    }
+                    Some(b'\r') => {
+                        i += 1;
                     }
                     Some(_) => {
                         let s = i;
@@ -107,7 +107,13 @@ pub fn load_string(csv: &str) -> Result<Sheet, String> {
             while i < n && b[i] != b';' && b[i] != b'\n' {
                 i += 1;
             }
-            f = &csv[s..i];
+            let slice = &csv[s..i];
+            if slice.contains('\r') {
+                owned = slice.replace('\r', "");
+                f = &owned;
+            } else {
+                f = slice;
+            }
         }
 
         if !f.is_empty() {
