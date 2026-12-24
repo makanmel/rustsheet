@@ -355,6 +355,28 @@ pub enum HAlign {
     Right,
 }
 
+impl Style {
+    /// Excel's layered style resolution: `self` wins field-by-field
+    /// over the level below (`under`). Option fields take the outer
+    /// layer's value when set. `bold`/`italic` are plain bools with no
+    /// "unset" state, so they OR through the chain — a cell in a bold
+    /// row can't become un-bold via its own record (Excel can express
+    /// b="0"; our flat bool can't, documented divergence).
+    pub fn layered_over(self, under: &Style) -> Style {
+        Style {
+            bold: self.bold || under.bold,
+            italic: self.italic || under.italic,
+            font: self.font.or(under.font),
+            font_size: self.font_size.or(under.font_size),
+            text_color: self.text_color.or(under.text_color),
+            fill_color: self.fill_color.or(under.fill_color),
+            align: self.align.or(under.align),
+            num_fmt: self.num_fmt.or(under.num_fmt),
+            borders: self.borders.or(under.borders),
+        }
+    }
+}
+
 impl Default for Style {
     fn default() -> Self {
         Style {

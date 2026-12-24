@@ -120,12 +120,24 @@ fn write_sheet(
     for (&row, &height) in sheet.row_heights() {
         ws.set_row_height(row, height as f64 * 0.75).map_err(err)?;
     }
+    // line-level style records — <col style> merges into the same
+    // ColOptions as widths (writer emits a single <col>); rows emit
+    // s + customFormat only when the row is written, which
+    // set_row_format itself guarantees
+    for (&col, st) in sheet.col_styles() {
+        ws.set_column_format(col as u16, &xlsx_format(st))
+            .map_err(err)?;
+    }
+    for (&row, st) in sheet.row_styles() {
+        ws.set_row_format(row, &xlsx_format(st)).map_err(err)?;
+    }
     let date_fmt = rust_xlsxwriter::Format::new().set_num_format("yyyy-mm-dd");
     // merges first: merge_range writes styled blanks across the whole
     // box (matching Excel's own output), then the cell loop below
     // overwrites the anchor with its real content + format
     for (a, w, h) in sheet.iter_merges() {
-        let fmt = sheet.style(a).map(xlsx_format).unwrap_or_default();
+        // resolved style — an anchor can inherit row/col formatting
+        let fmt = sheet.style(a).map(|s| xlsx_format(&s)).unwrap_or_default();
         ws.merge_range(
             a.row,
             a.col as u16,
@@ -284,18 +296,36 @@ pub fn load_file(path: &Path) -> Result<Vec<(String, Sheet, Vec<f32>)>, String> 
     Ok(out)
 }
 
-fn read_row_height(e: &quick_xml::events::BytesStart, sheet: &mut Sheet) {
+/// <row> attributes: `ht` height plus the `s`/`customFormat` style
+/// pair — `s` alone only styles cells created later in Excel, so
+/// without customFormat it isn't a row-level record.
+fn read_row_attrs(e: &quick_xml::events::BytesStart, sheet: &mut Sheet, styles: &[Style]) {
     let mut row: Option<u32> = None;
     let mut height: Option<f32> = None;
+    let mut xf: Option<usize> = None;
+    let mut custom = false;
     for attr in e.attributes().flatten() {
         match attr.key.local_name().as_ref() {
             "r" => row = attr_str(&attr).parse().ok(),
             "ht" => height = attr_str(&attr).parse().ok(),
+            "s" => xf = attr_str(&attr).parse().ok(),
+            "customFormat" => {
+                let v = attr_str(&attr);
+                custom = v == "1" || v.eq_ignore_ascii_case("true");
+            }
             _ => {}
         }
     }
-    if let (Some(row), Some(height)) = (row.and_then(|r| r.checked_sub(1)), height) {
+    let Some(row) = row.and_then(|r| r.checked_sub(1)) else {
+        return;
+    };
+    if let Some(height) = height {
         sheet.set_row_height(row, height * (4.0 / 3.0));
+    }
+    if custom {
+        if let Some(st) = xf.and_then(|i| styles.get(i)) {
+            sheet.set_row_style(row, Some(*st));
+        }
     }
 }
 
@@ -325,6 +355,11 @@ fn load_sheet_part(
             let px = attr("width")
                 .map(|w| (w as f32 * 7.0 + 5.0).clamp(30.0, 400.0))
                 .unwrap_or(crate::model::COL_W_PX);
+            // <col style="n"> = a column-level default style — one
+            // record per column, resolved under cells/rows at paint
+            let cstyle = attr("style")
+                .and_then(|si| styles.get(si as usize))
+                .copied();
             for c in min as usize..=max as usize {
                 if c == 0 {
                     continue;
@@ -333,6 +368,9 @@ fn load_sheet_part(
                     col_widths.resize(c, crate::model::COL_W_PX);
                 }
                 col_widths[c - 1] = px;
+                if let Some(st) = cstyle {
+                    sheet.set_col_style(c as u32 - 1, Some(st));
+                }
             }
         }
     }
@@ -406,7 +444,7 @@ fn load_sheet_part(
         loop {
             match rdr.read_event_into(&mut buf) {
                 Ok(quick_xml::events::Event::Start(e)) => match e.local_name().as_ref() {
-                    "row" => read_row_height(&e, &mut sheet),
+                    "row" => read_row_attrs(&e, &mut sheet, styles),
                     "c" => {
                         cur = Some(pending_attrs(&e));
                     }
@@ -558,7 +596,7 @@ fn load_sheet_part(
                                 }
                             }
                         }
-                        "row" => read_row_height(&e, &mut sheet),
+                        "row" => read_row_attrs(&e, &mut sheet, styles),
                         "mergeCell" => {
                             if let Some(rect) = merge_ref_of(&e) {
                                 merges.push(rect);

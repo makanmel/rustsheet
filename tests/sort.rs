@@ -135,13 +135,13 @@ fn raw_style_and_empty_cells_travel_undo_redo_and_outside_stays_put() {
     assert!(sort_range(&mut sheet, &mut undo, (1, 2, 1, 2), 0, false));
     assert_eq!(sheet.raw(&r("C3")), "=A1+10");
     assert_eq!(sheet.value(&r("C3")).display(), "17");
-    assert_eq!(sheet.style(&r("B3")), Some(&red));
-    assert_eq!(sheet.style(&r("B2")), None);
-    assert_eq!(sheet.style(&r("C2")), Some(&blue));
-    assert_eq!(sheet.style(&r("C3")), None);
+    assert_eq!(sheet.cell_style(&r("B3")), Some(&red));
+    assert_eq!(sheet.cell_style(&r("B2")), None);
+    assert_eq!(sheet.cell_style(&r("C2")), Some(&blue));
+    assert_eq!(sheet.cell_style(&r("C3")), None);
     for cell in ["A1", "A2", "D2", "B1", "B4", "E1"] {
         assert_eq!(sheet.raw(&r(cell)), before.raw(&r(cell)));
-        assert_eq!(sheet.style(&r(cell)), before.style(&r(cell)));
+        assert_eq!(sheet.cell_style(&r(cell)), before.cell_style(&r(cell)));
     }
     assert_eq!(sheet.value(&r("E1")).display(), "1");
     assert!(undo.undo(&mut sheet, &mut []));
@@ -150,12 +150,12 @@ fn raw_style_and_empty_cells_travel_undo_redo_and_outside_stays_put() {
         for col in 0..5 {
             let cell = CellRef { col, row };
             assert_eq!(sheet.raw(&cell), before.raw(&cell));
-            assert_eq!(sheet.style(&cell), before.style(&cell));
+            assert_eq!(sheet.cell_style(&cell), before.cell_style(&cell));
         }
     }
     assert!(undo.redo(&mut sheet, &mut []));
     assert_eq!(sheet.raw(&r("C3")), "=A1+10");
-    assert_eq!(sheet.style(&r("B3")), Some(&red));
+    assert_eq!(sheet.cell_style(&r("B3")), Some(&red));
     assert!(!undo.can_redo());
 }
 
@@ -172,9 +172,9 @@ fn selected_column_offset_and_style_only_blanks_are_moved() {
     sheet.set_style(&r("B3"), Some(style));
     sort_range(&mut sheet, &mut UndoStack::new(), (2, 1, 2, 1), 1, false);
     assert_eq!(sheet.raw(&r("B2")), "");
-    assert_eq!(sheet.style(&r("B2")), Some(&style));
+    assert_eq!(sheet.cell_style(&r("B2")), Some(&style));
     assert_eq!(sheet.raw(&r("B3")), "first");
-    assert_eq!(sheet.style(&r("B3")), None);
+    assert_eq!(sheet.cell_style(&r("B3")), None);
 }
 
 #[test]

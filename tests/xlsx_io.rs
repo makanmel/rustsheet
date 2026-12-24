@@ -75,7 +75,7 @@ fn xlsx_round_trip() {
     assert_eq!(loaded.raw(&r("A2")), "=A1*2");
     assert_eq!(loaded.value(&r("A2")).display(), "20");
     // style survives
-    let st = loaded.style(&r("B1")).expect("B1 style lost");
+    let st = loaded.cell_style(&r("B1")).expect("B1 style lost");
     assert!(st.bold);
     assert!(st.italic);
     assert_eq!(st.font, Some(0));
@@ -84,24 +84,28 @@ fn xlsx_round_trip() {
     assert_eq!(st.align, Some(HAlign::Center));
     // number formats survive
     assert_eq!(
-        loaded.style(&r("C1")).and_then(|s| s.num_fmt),
+        loaded.cell_style(&r("C1")).and_then(|s| s.num_fmt),
         Some(NumFmt::Percent(1))
     );
     assert_eq!(
-        loaded.style(&r("C2")).and_then(|s| s.num_fmt),
+        loaded.cell_style(&r("C2")).and_then(|s| s.num_fmt),
         Some(NumFmt::Fixed(2))
     );
     assert_eq!(
-        loaded.value(&r("C1")).display_fmt(loaded.style(&r("C1"))),
+        loaded
+            .value(&r("C1"))
+            .display_fmt(loaded.cell_style(&r("C1"))),
         "12.5%"
     );
     assert_eq!(
-        loaded.value(&r("C2")).display_fmt(loaded.style(&r("C2"))),
+        loaded
+            .value(&r("C2"))
+            .display_fmt(loaded.cell_style(&r("C2"))),
         "123.50"
     );
     // styled-but-empty keeps its fill
     assert_eq!(
-        loaded.style(&r("D3")).and_then(|s| s.fill_color),
+        loaded.cell_style(&r("D3")).and_then(|s| s.fill_color),
         Some([0, 200, 0])
     );
 }
@@ -348,7 +352,7 @@ fn xlsx_borders_round_trip() {
     // written edges come back as set_border_* outputs — default-color
     // edges may read back black, which is the documented None→black
     // fallback
-    let a1 = loaded.style(&r("A1")).and_then(|s| s.borders).unwrap();
+    let a1 = loaded.cell_style(&r("A1")).and_then(|s| s.borders).unwrap();
     for e in [a1.left, a1.right, a1.top, a1.bottom] {
         assert_eq!(
             e.map(|e| e.weight),
@@ -356,14 +360,14 @@ fn xlsx_borders_round_trip() {
             "A1 side lost"
         );
     }
-    let b2 = loaded.style(&r("B2")).and_then(|s| s.borders).unwrap();
+    let b2 = loaded.cell_style(&r("B2")).and_then(|s| s.borders).unwrap();
     assert_eq!(b2.top.map(|e| e.weight), Some(BorderWeight::Medium));
     assert_eq!(b2.top.and_then(|e| e.color), Some([0, 0, 255]));
     assert_eq!(b2.bottom.map(|e| e.weight), Some(BorderWeight::Thick));
     assert_eq!(b2.left, None);
     assert_eq!(b2.right, None);
     // untouched cells keep no border entry at all
-    assert_eq!(loaded.style(&r("C3")).and_then(|s| s.borders), None);
+    assert_eq!(loaded.cell_style(&r("C3")).and_then(|s| s.borders), None);
 }
 
 #[test]
@@ -466,4 +470,40 @@ fn xlsx_overlapping_merges_load_tolerantly() {
     // the first valid merge applies; overlap + garbage are skipped
     assert_eq!(loaded.merge_span(&r("A1")), Some((2, 1)));
     assert_eq!(loaded.iter_merges().count(), 1);
+}
+
+#[test]
+fn xlsx_line_style_round_trip() {
+    let mut sheet = Sheet::new();
+    sheet.set_col_style(
+        1,
+        Some(Style {
+            bold: true,
+            fill_color: Some([9, 9, 9]),
+            ..Default::default()
+        }),
+    );
+    sheet.set_row_style(
+        3,
+        Some(Style {
+            italic: true,
+            ..Default::default()
+        }),
+    );
+    // a data cell on the styled row so the <row> element is written
+    sheet.set_raw(&r("B4"), "x");
+    let path =
+        std::env::temp_dir().join(format!("rustsheet_linestyles_{}.xlsx", std::process::id()));
+    xlsx_io::save_file(&path, &[("S", &sheet, &[])]).unwrap();
+    let book = xlsx_io::load_file(&path).unwrap();
+    std::fs::remove_file(&path).ok();
+    let loaded = &book[0].1;
+    let cs = loaded.col_style(1).expect("col style lost");
+    assert!(cs.bold);
+    assert_eq!(cs.fill_color, Some([9, 9, 9]));
+    assert!(loaded.row_style(3).is_some_and(|s| s.italic));
+    // resolution chains through both records — including a bare cell
+    let s = loaded.style(&r("B4")).unwrap();
+    assert!(s.bold && s.italic);
+    assert!(loaded.style(&r("B20")).unwrap().bold);
 }

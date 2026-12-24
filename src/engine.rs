@@ -58,6 +58,14 @@ impl SelStats {
 pub struct Sheet {
     cells: FxHashMap<CellRef, Cell>,
     row_heights: FxHashMap<u32, f32>,
+    /// row-level default styles — a whole-row format op writes ONE
+    /// record here instead of materializing ~16k cell styles; cells
+    /// typed later inherit it through `style()`'s resolution chain
+    row_styles: FxHashMap<u32, Style>,
+    /// column-level default styles — same idea for whole-column ops
+    /// (Excel's `<col style=...>`); a full-sheet restyle costs 702
+    /// records, not 702M cell entries
+    col_styles: FxHashMap<u32, Style>,
     /// merge anchor -> record
     merges: FxHashMap<CellRef, Merged>,
     /// covered non-anchor cell -> anchor, for O(1) hit testing
@@ -407,9 +415,91 @@ impl Sheet {
         }
     }
 
-    /// Borrow a cell's style, if any.
-    pub fn style(&self, r: &CellRef) -> Option<&Style> {
+    /// The cell's own style record only — no row/column inheritance.
+    /// Use this for writers (restyle bases, xlsx per-cell output) so
+    /// inherited row/col formatting isn't flattened into cell records.
+    pub fn cell_style(&self, r: &CellRef) -> Option<&Style> {
         self.cells.get(r).and_then(|c| c.style.as_deref())
+    }
+
+    /// Resolved style for rendering/copying: cell fields win over row,
+    /// row over column, column over the workbook default — Excel's
+    /// precedence. Merging is per-field (`Style::layered_over`), so a
+    /// cell's fill survives a column's font. Costs at most two extra
+    /// hashmap lookups on top of the cell lookup. `None` when no layer
+    /// carries a style.
+    pub fn style(&self, r: &CellRef) -> Option<Style> {
+        let (cell, row, col) = (
+            self.cell_style(r),
+            self.row_styles.get(&r.row),
+            self.col_styles.get(&r.col),
+        );
+        if cell.is_none() && row.is_none() && col.is_none() {
+            return None;
+        }
+        let mut s = col.copied().unwrap_or_default();
+        if let Some(row) = row {
+            s = row.layered_over(&s);
+        }
+        if let Some(cell) = cell {
+            s = cell.layered_over(&s);
+        }
+        Some(s)
+    }
+
+    /// Raw row-level style record, if the row was ever formatted.
+    pub fn row_style(&self, row: u32) -> Option<&Style> {
+        self.row_styles.get(&row)
+    }
+
+    /// Raw column-level style record.
+    pub fn col_style(&self, col: u32) -> Option<&Style> {
+        self.col_styles.get(&col)
+    }
+
+    /// All row-level style records (file IO).
+    pub fn row_styles(&self) -> &FxHashMap<u32, Style> {
+        &self.row_styles
+    }
+
+    /// All column-level style records (file IO).
+    pub fn col_styles(&self) -> &FxHashMap<u32, Style> {
+        &self.col_styles
+    }
+
+    /// Set or clear a row's default style. Returns false on no-ops
+    /// and on rows past the xlsx bound (a record that can't round-trip
+    /// or render inside the grid isn't kept).
+    pub fn set_row_style(&mut self, row: u32, style: Option<Style>) -> bool {
+        if row >= 1_048_576 || self.row_style(row).copied() == style {
+            return false;
+        }
+        match style {
+            Some(s) => {
+                self.row_styles.insert(row, s);
+            }
+            None => {
+                self.row_styles.remove(&row);
+            }
+        }
+        true
+    }
+
+    /// Set or clear a column's default style — same contract as
+    /// `set_row_style`, bounded at xlsx's 16384 columns.
+    pub fn set_col_style(&mut self, col: u32, style: Option<Style>) -> bool {
+        if col >= 16384 || self.col_style(col).copied() == style {
+            return false;
+        }
+        match style {
+            Some(s) => {
+                self.col_styles.insert(col, s);
+            }
+            None => {
+                self.col_styles.remove(&col);
+            }
+        }
+        true
     }
 
     /// Insert a row at index `i`; cells at/below move down, formulas
@@ -504,7 +594,29 @@ impl Sheet {
                 }
             }
         }
-        if matches!(op, GridOp::InsertRow(_) | GridOp::DeleteRow(_)) {
+        // row/col metadata maps shift with the grid like cells do —
+        // entries on a deleted line drop, inserts re-index the rest
+        let col_op = matches!(op, GridOp::InsertCol(_) | GridOp::DeleteCol(_));
+        let remap = |m: &FxHashMap<u32, Style>, bound: u32| -> FxHashMap<u32, Style> {
+            m.iter()
+                .filter_map(|(&line, &st)| {
+                    let pos = adjust_ref(
+                        CellRef {
+                            col: line,
+                            row: line,
+                        },
+                        op,
+                        false,
+                    )?;
+                    let line = if col_op { pos.col } else { pos.row };
+                    (line < bound).then_some((line, st))
+                })
+                .collect()
+        };
+        if col_op {
+            self.col_styles = remap(&self.col_styles, 16384);
+        } else {
+            self.row_styles = remap(&self.row_styles, 1_048_576);
             self.row_heights = std::mem::take(&mut self.row_heights)
                 .into_iter()
                 .filter_map(|(row, height)| {

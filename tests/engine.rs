@@ -523,7 +523,7 @@ fn clear_keeps_style() {
     // Delete key = set_raw("") — content goes, style stays
     sh.set_raw(&r("A1"), "");
     assert_eq!(sh.raw(&r("A1")), "");
-    assert!(sh.style(&r("A1")).is_some());
+    assert!(sh.cell_style(&r("A1")).is_some());
     // clearing an unstyled cell still drops it entirely
     sh.set_raw(&r("B1"), "x");
     sh.set_raw(&r("B1"), "");
@@ -1418,7 +1418,7 @@ fn covered_cells_keep_style_and_block_of_their_own() {
     sh.merge(0, 1, 0, 0).unwrap();
     // covered cell keeps its map entry + style; only the raw hid
     assert!(sh.cell(&r("B1")).is_some());
-    assert!(sh.style(&r("B1")).unwrap().bold);
+    assert!(sh.cell_style(&r("B1")).unwrap().bold);
     sh.unmerge(&r("A1"));
     assert_eq!(sh.raw(&r("B1")), "x");
 }
@@ -1492,4 +1492,119 @@ fn sel_stats_multi_rect_dedupes_and_bulk_falls_back_to_raw() {
     let st = sh.sel_stats(&[(0, 0, 0, 1), (0, 1, 0, 0)]);
     assert_eq!(st.count, 2);
     assert_eq!(st.sum, 7.0);
+}
+
+#[test]
+fn line_style_chain_precedence() {
+    use rustsheet::model::Style;
+    let mut sh = Sheet::new();
+    let col = Style {
+        fill_color: Some([1, 0, 0]),
+        font_size: Some(12.0),
+        ..Default::default()
+    };
+    let row = Style {
+        bold: true,
+        fill_color: Some([0, 1, 0]),
+        ..Default::default()
+    };
+    let cell = Style {
+        text_color: Some([0, 0, 1]),
+        ..Default::default()
+    };
+    sh.set_col_style(2, Some(col));
+    sh.set_row_style(4, Some(row));
+    sh.set_style(&r("C5"), Some(cell));
+    // per-field merge: cell's text_color, row's bold+fill (over col),
+    // col's font_size — Excel's cell > row > column precedence
+    let s = sh.style(&r("C5")).unwrap();
+    assert_eq!(s.text_color, Some([0, 0, 1]));
+    assert!(s.bold);
+    assert_eq!(s.fill_color, Some([0, 1, 0]));
+    assert_eq!(s.font_size, Some(12.0));
+    // resolution doesn't flatten records — the cell keeps its own
+    assert_eq!(sh.cell_style(&r("C5")), Some(&cell));
+    // col alone on a different row, row alone on a different col
+    assert_eq!(sh.style(&r("C1")).unwrap().fill_color, Some([1, 0, 0]));
+    let s = sh.style(&r("A5")).unwrap();
+    assert!(s.bold && s.fill_color == Some([0, 1, 0]));
+    // untouched cell: no layer, no style
+    assert_eq!(sh.style(&r("Z9")), None);
+}
+
+#[test]
+fn line_style_late_cells_inherit() {
+    use rustsheet::model::Style;
+    // cells typed AFTER a line format inherit through the chain — the
+    // records are defaults, not per-cell materialization
+    let mut sh = Sheet::new();
+    sh.set_col_style(
+        0,
+        Some(Style {
+            bold: true,
+            ..Default::default()
+        }),
+    );
+    sh.set_row_style(
+        0,
+        Some(Style {
+            italic: true,
+            ..Default::default()
+        }),
+    );
+    sh.set_raw(&r("A1"), "new");
+    let s = sh.style(&r("A1")).unwrap();
+    assert!(s.bold && s.italic);
+    assert_eq!(sh.cell_style(&r("A1")), None);
+    // removing the col record leaves the row's contribution
+    sh.set_col_style(0, None);
+    let s = sh.style(&r("A1")).unwrap();
+    assert!(s.italic && !s.bold);
+    sh.set_row_style(0, None);
+    assert_eq!(sh.style(&r("A1")), None);
+}
+
+#[test]
+fn line_style_bounds_and_noops() {
+    use rustsheet::model::Style;
+    let mut sh = Sheet::new();
+    assert!(!sh.set_col_style(16384, Some(Style::default())));
+    assert!(!sh.set_row_style(1_048_576, Some(Style::default())));
+    assert!(!sh.set_col_style(5, None));
+    assert!(sh.set_col_style(5, Some(Style::default())));
+    assert!(!sh.set_col_style(5, Some(Style::default())));
+}
+
+#[test]
+fn line_styles_remap_on_grid_ops() {
+    use rustsheet::model::Style;
+    let mut sh = Sheet::new();
+    let bold = Style {
+        bold: true,
+        ..Default::default()
+    };
+    let ital = Style {
+        italic: true,
+        ..Default::default()
+    };
+    sh.set_col_style(1, Some(bold));
+    sh.set_col_style(3, Some(ital));
+    sh.set_row_style(2, Some(bold));
+    // insert before them shifts the records; other axis untouched
+    sh.insert_col(0);
+    assert!(sh.col_style(2).is_some_and(|s| s.bold));
+    assert!(sh.col_style(4).is_some_and(|s| s.italic));
+    assert!(sh.col_style(1).is_none());
+    assert!(sh.row_style(2).is_some_and(|s| s.bold));
+    // deleting the shifted col drops its record
+    sh.delete_col(2);
+    assert!(sh.col_style(2).is_none());
+    assert!(sh.col_style(3).is_some_and(|s| s.italic));
+    // rows remap on row ops; the col records don't move
+    sh.insert_row(0);
+    assert!(sh.row_style(3).is_some_and(|s| s.bold));
+    assert!(sh.row_style(2).is_none());
+    assert!(sh.col_style(3).is_some_and(|s| s.italic));
+    sh.delete_row(3);
+    assert!(sh.row_style(3).is_none());
 }

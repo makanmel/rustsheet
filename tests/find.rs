@@ -84,7 +84,7 @@ fn replace_all_retypes_recalculates_and_is_one_undo_step() {
     assert_eq!(search.replace_cells(&mut sheet, &mut undo, &hits, "42"), 2);
     assert_eq!(sheet.value(&r("A1")), &Value::Number(42.0));
     assert_eq!(sheet.value(&r("B2")), &Value::Number(84.0));
-    assert!(sheet.style(&r("A1")).is_some());
+    assert!(sheet.cell_style(&r("A1")).is_some());
     assert!(undo.undo(&mut sheet, &mut Vec::new()));
     assert_eq!(sheet.raw(&r("A1")), "tag");
     assert_eq!(sheet.raw(&r("A2")), "TAG");

@@ -36,6 +36,19 @@ enum Edit {
         old: f32,
         new: f32,
     },
+    /// one row-level style record — a whole-row format op costs a
+    /// single entry instead of one edit per cell on the line
+    RowStyle {
+        row: u32,
+        old: Option<Style>,
+        new: Option<Style>,
+    },
+    /// one column-level style record (Excel's `<col style>`)
+    ColStyle {
+        col: u32,
+        old: Option<Style>,
+        new: Option<Style>,
+    },
     /// one merge/unmerge at `anchor`. The merge record carries the
     /// covered cells' raws, so undo is just unmerge (restore stash)
     /// and redo of a merge re-drops them — no separate cell edits.
@@ -68,6 +81,10 @@ impl Edit {
                 format!("width of column {}", CellRef::col_name(*col as u32))
             }
             Edit::Height { row, .. } => format!("height of row {}", row + 1),
+            Edit::RowStyle { row, .. } => format!("formatting of row {}", row + 1),
+            Edit::ColStyle { col, .. } => {
+                format!("formatting of column {}", CellRef::col_name(*col))
+            }
             Edit::Merge { added, .. } => {
                 if *added {
                     "merge cells".into()
@@ -152,7 +169,7 @@ impl UndoStack {
         cell: &CellRef,
         new_style: Option<Style>,
     ) -> bool {
-        let old_style = sheet.style(cell).copied();
+        let old_style = sheet.cell_style(cell).copied();
         if old_style == new_style {
             return false;
         }
@@ -209,6 +226,45 @@ impl UndoStack {
         }
         let new = sheet.row_height(row);
         self.push_edit(Edit::Height { row, old, new });
+        true
+    }
+
+    /// Apply a row-level style and record the inverse — whole-row
+    /// selections write one record per row, never per-cell entries.
+    pub fn record_row_style(
+        &mut self,
+        sheet: &mut Sheet,
+        row: u32,
+        new_style: Option<Style>,
+    ) -> bool {
+        let old = sheet.row_style(row).copied();
+        if !sheet.set_row_style(row, new_style) {
+            return false;
+        }
+        self.push_edit(Edit::RowStyle {
+            row,
+            old,
+            new: new_style,
+        });
+        true
+    }
+
+    /// Apply a column-level style and record the inverse.
+    pub fn record_col_style(
+        &mut self,
+        sheet: &mut Sheet,
+        col: u32,
+        new_style: Option<Style>,
+    ) -> bool {
+        let old = sheet.col_style(col).copied();
+        if !sheet.set_col_style(col, new_style) {
+            return false;
+        }
+        self.push_edit(Edit::ColStyle {
+            col,
+            old,
+            new: new_style,
+        });
         true
     }
 
@@ -354,6 +410,12 @@ impl UndoStack {
             Edit::Height { row, old, .. } => {
                 sheet.set_row_height(*row, *old);
             }
+            Edit::RowStyle { row, old, .. } => {
+                sheet.set_row_style(*row, *old);
+            }
+            Edit::ColStyle { col, old, .. } => {
+                sheet.set_col_style(*col, *old);
+            }
             Edit::Merge {
                 anchor,
                 w,
@@ -410,6 +472,12 @@ impl UndoStack {
             }
             Edit::Height { row, new, .. } => {
                 sheet.set_row_height(*row, *new);
+            }
+            Edit::RowStyle { row, new, .. } => {
+                sheet.set_row_style(*row, *new);
+            }
+            Edit::ColStyle { col, new, .. } => {
+                sheet.set_col_style(*col, *new);
             }
             Edit::Merge {
                 anchor,

@@ -1,3 +1,4 @@
+use crate::ui::icons::{ToolbarAction, icon_button};
 use eframe::egui;
 use rustsheet::csv_io;
 use rustsheet::engine::{SelStats, Sheet};
@@ -581,6 +582,19 @@ enum BigOp {
     Sort,
 }
 
+/// Selection shape for style ops. Whole-column and whole-row picks
+/// (header click/drag) write ONE style record per line — Excel's
+/// `<col style>`/`customFormat` semantics — so a full-sheet restyle
+/// stays O(#lines) and skips the >1M-cell modal entirely. Anything
+/// else goes through the per-cell path (which keeps the gate).
+enum LineSel {
+    Cells,
+    /// whole columns lo..=hi selected
+    Cols(u32, u32),
+    /// whole rows lo..=hi selected
+    Rows(u32, u32),
+}
+
 /// Result handed back from a worker thread.
 struct JobDone {
     /// None when the worker panicked — the UI keeps its own sheet
@@ -756,6 +770,9 @@ fn load_system_fonts(ctx: &egui::Context) -> (std::collections::HashSet<String>,
             break;
         }
     }
+    // toolbar icons — phosphor slots behind the primary face so its
+    // private-use glyphs resolve wherever they appear
+    egui_phosphor::add_to_fonts(&mut defs, egui_phosphor::Variant::Regular);
     ctx.set_fonts(defs);
     (registered, default_face)
 }
@@ -863,6 +880,9 @@ fn spawn_font_scan(ctx: egui::Context) -> std::sync::mpsc::Receiver<FontScan> {
                 .or_default()
                 .insert(0, "Consolas".into());
         }
+        // keep the icon font across this rebuild — set_fonts replaces
+        // all definitions wholesale
+        egui_phosphor::add_to_fonts(&mut defs, egui_phosphor::Variant::Regular);
         ctx.set_fonts(defs);
         ctx.request_repaint();
         let _ = tx.send(FontScan { faces });
@@ -1218,6 +1238,32 @@ fn border_edge(w: BorderWeight) -> BorderEdge {
     BorderEdge {
         weight: w,
         color: None,
+    }
+}
+
+/// Increase/decrease-decimal on a number format, keeping the format
+/// family. `shown` = decimals a General-format cell currently displays
+/// (line records pass 0 — there's no value to measure).
+fn decimals_nf(
+    nf: Option<rustsheet::model::NumFmt>,
+    shown: u8,
+    more: bool,
+) -> rustsheet::model::NumFmt {
+    use rustsheet::model::NumFmt;
+    let step = |d: u8| {
+        if more {
+            d.saturating_add(1).min(9)
+        } else {
+            d.saturating_sub(1)
+        }
+    };
+    match nf {
+        None => NumFmt::Fixed(step(shown)),
+        Some(NumFmt::Fixed(d)) => NumFmt::Fixed(step(d)),
+        Some(NumFmt::Grouped(d)) => NumFmt::Grouped(step(d)),
+        Some(NumFmt::Currency(d, c)) => NumFmt::Currency(step(d), c),
+        Some(NumFmt::Percent(d)) => NumFmt::Percent(step(d)),
+        Some(NumFmt::Date) => NumFmt::Fixed(step(0)),
     }
 }
 
@@ -2211,18 +2257,85 @@ impl SheetApp {
         (a <= b && x <= y).then_some((a, b, x, y))
     }
 
-    /// Apply a style mutation to every selected cell on a worker — a
-    /// huge range is guarded by the modal first, and the loop polls
-    /// the job's cancel flag. The whole range is one undo step.
+    /// Which selection shape the style op is pointed at — see LineSel.
+    /// A header click leaves the focus on row 0/col 0 and the anchor
+    /// on the grid's far edge, which is exactly this signature.
+    fn line_sel(&self) -> LineSel {
+        let (c0, c1, r0, r1) = self.sel_range();
+        if r0 == 0 && r1 == VISIBLE_ROWS - 1 {
+            LineSel::Cols(c0, c1)
+        } else if c0 == 0 && c1 == VISIBLE_COLS - 1 {
+            LineSel::Rows(r0, r1)
+        } else {
+            LineSel::Cells
+        }
+    }
+
+    /// Apply a style mutation on a worker — whole-column/row
+    /// selections write line-level records, everything else loops
+    /// cells with the huge-range modal as the gate. One undo step
+    /// either way.
     fn restyle_sel(&mut self, ctx: &egui::Context, f: impl Fn(&mut Style) + Send + 'static) {
         if self.busy {
             return;
         }
-        if self.sel_cell_count() > HUGE_SEL {
-            self.pending_big = Some(BigOp::Style(Box::new(f)));
-            return;
+        match self.line_sel() {
+            LineSel::Cols(lo, hi) => self.line_style_apply(ctx, true, lo, hi, f),
+            LineSel::Rows(lo, hi) => self.line_style_apply(ctx, false, lo, hi, f),
+            LineSel::Cells => {
+                if self.sel_cell_count() > HUGE_SEL {
+                    self.pending_big = Some(BigOp::Style(Box::new(f)));
+                    return;
+                }
+                self.restyle_apply(ctx, self.sel_range(), f);
+            }
         }
-        self.restyle_apply(ctx, self.sel_range(), f);
+    }
+
+    /// Whole-column/row restyle worker — `f` merges into each line's
+    /// own style record (base = the record, not resolved, so cell and
+    /// cross-axis layers keep winning). `cols` picks which map.
+    fn line_style_apply(
+        &mut self,
+        ctx: &egui::Context,
+        cols: bool,
+        lo: u32,
+        hi: u32,
+        f: impl Fn(&mut Style) + Send + 'static,
+    ) {
+        self.run_job(
+            ctx.clone(),
+            "Styling…",
+            move |mut sheet, mut undo, _cancel| {
+                let mut changed = false;
+                undo.begin_batch();
+                for line in lo..=hi {
+                    let mut st = if cols {
+                        sheet.col_style(line).copied()
+                    } else {
+                        sheet.row_style(line).copied()
+                    }
+                    .unwrap_or_default();
+                    f(&mut st);
+                    changed |= if cols {
+                        undo.record_col_style(&mut sheet, line, Some(st))
+                    } else {
+                        undo.record_row_style(&mut sheet, line, Some(st))
+                    };
+                }
+                undo.end_batch();
+                JobDone {
+                    sheet: Some(sheet),
+                    undo: Some(undo),
+                    status: "Styled".into(),
+                    file_path: None,
+                    dirty: changed.then_some(true),
+                    col_w: None,
+                    widths: None,
+                    book: None,
+                }
+            },
+        );
     }
 
     /// The restyle worker — split out so the big-op modal can replay
@@ -2250,7 +2363,10 @@ impl SheetApp {
                             break 'rows;
                         }
                         let cell = CellRef { col, row };
-                        let mut st = sheet.style(&cell).copied().unwrap_or_default();
+                        // base = the cell's OWN record — writing the
+                        // resolved style would flatten inherited
+                        // row/col formatting into every cell
+                        let mut st = sheet.cell_style(&cell).copied().unwrap_or_default();
                         f(&mut st);
                         changed |= undo.record_style(&mut sheet, &cell, Some(st));
                     }
@@ -2275,15 +2391,141 @@ impl SheetApp {
 
     /// Borders menu op — restyle_sel can't take it because outside ops
     /// need the cell's position inside the range, not just `&mut Style`.
+    /// Line selections take the record path like other style ops.
     fn borders_sel(&mut self, ctx: &egui::Context, op: BorderOp) {
         if self.busy {
             return;
         }
-        if self.sel_cell_count() > HUGE_SEL {
-            self.pending_big = Some(BigOp::Border(op));
-            return;
+        match self.line_sel() {
+            LineSel::Cols(lo, hi) => self.borders_lines_apply(ctx, true, lo, hi, op),
+            LineSel::Rows(lo, hi) => self.borders_lines_apply(ctx, false, lo, hi, op),
+            LineSel::Cells => {
+                if self.sel_cell_count() > HUGE_SEL {
+                    self.pending_big = Some(BigOp::Border(op));
+                    return;
+                }
+                self.borders_apply(ctx, self.sel_range(), op);
+            }
         }
-        self.borders_apply(ctx, self.sel_range(), op);
+    }
+
+    /// Whole-column/row border worker. A line record can only carry
+    /// along-axis edges uniformly: Outside on columns = left/right
+    /// edges of the first/last column, on rows = top/bottom; `All`
+    /// boxes every cell on the line; `Bottom` is uniform either way.
+    /// `All`/`Clear` also sweep OCCUPIED cells in scope (Excel clears
+    /// cell-level borders too) — sparse, so still cheap.
+    fn borders_lines_apply(
+        &mut self,
+        ctx: &egui::Context,
+        cols: bool,
+        lo: u32,
+        hi: u32,
+        op: BorderOp,
+    ) {
+        self.run_job(
+            ctx.clone(),
+            "Borders…",
+            move |mut sheet, mut undo, cancel| {
+                let mut changed = false;
+                let mut cancelled = false;
+                undo.begin_batch();
+                for line in lo..=hi {
+                    let mut st = if cols {
+                        sheet.col_style(line).copied()
+                    } else {
+                        sheet.row_style(line).copied()
+                    }
+                    .unwrap_or_default();
+                    match op {
+                        BorderOp::All => {
+                            st.borders = Some(BorderSet::all(border_edge(BorderWeight::Thin)));
+                        }
+                        BorderOp::Clear => st.borders = None,
+                        BorderOp::Outside | BorderOp::ThickOutside => {
+                            let w = if op == BorderOp::Outside {
+                                BorderWeight::Thin
+                            } else {
+                                BorderWeight::Thick
+                            };
+                            let mut b = st.borders.unwrap_or_default();
+                            let e = border_edge(w);
+                            if cols {
+                                if line == lo {
+                                    b.left = Some(e);
+                                }
+                                if line == hi {
+                                    b.right = Some(e);
+                                }
+                            } else {
+                                if line == lo {
+                                    b.top = Some(e);
+                                }
+                                if line == hi {
+                                    b.bottom = Some(e);
+                                }
+                            }
+                            st.borders = b.or_none();
+                        }
+                        BorderOp::Bottom => {
+                            let mut b = st.borders.unwrap_or_default();
+                            b.bottom = Some(border_edge(BorderWeight::Thin));
+                            st.borders = b.or_none();
+                        }
+                    }
+                    changed |= if cols {
+                        undo.record_col_style(&mut sheet, line, Some(st))
+                    } else {
+                        undo.record_row_style(&mut sheet, line, Some(st))
+                    };
+                }
+                if matches!(op, BorderOp::All | BorderOp::Clear) {
+                    // cell-level borders under the records — Excel
+                    // updates those too, and only occupied cells exist
+                    let scope: Vec<CellRef> = sheet
+                        .iter_cells()
+                        .filter(|(cr, _)| {
+                            if cols {
+                                cr.col >= lo && cr.col <= hi
+                            } else {
+                                cr.row >= lo && cr.row <= hi
+                            }
+                        })
+                        .map(|(cr, _)| *cr)
+                        .collect();
+                    let mut n = 0u64;
+                    for cr in scope {
+                        n += 1;
+                        if n % 8192 == 0 && cancel.load(Ordering::Relaxed) {
+                            cancelled = true;
+                            break;
+                        }
+                        let mut st = sheet.cell_style(&cr).copied().unwrap_or_default();
+                        if op == BorderOp::All {
+                            st.borders = Some(BorderSet::all(border_edge(BorderWeight::Thin)));
+                        } else {
+                            st.borders = None;
+                        }
+                        let new = (st != Style::default()).then_some(st);
+                        changed |= undo.record_style(&mut sheet, &cr, new);
+                    }
+                }
+                undo.end_batch();
+                if cancelled {
+                    return JobDone::cancelled();
+                }
+                JobDone {
+                    sheet: Some(sheet),
+                    undo: Some(undo),
+                    status: "Borders applied".into(),
+                    file_path: None,
+                    dirty: changed.then_some(true),
+                    col_w: None,
+                    widths: None,
+                    book: None,
+                }
+            },
+        );
     }
 
     /// The border worker — `apply_border` merges per cell inside the
@@ -2306,7 +2548,7 @@ impl SheetApp {
                             break 'rows;
                         }
                         let cell = CellRef { col, row };
-                        let mut st = sheet.style(&cell).copied().unwrap_or_default();
+                        let mut st = sheet.cell_style(&cell).copied().unwrap_or_default();
                         apply_border(&mut st, col, row, range, op);
                         changed |= undo.record_style(&mut sheet, &cell, Some(st));
                     }
@@ -2440,11 +2682,73 @@ impl SheetApp {
         if self.busy {
             return;
         }
-        if self.sel_cell_count() > HUGE_SEL {
-            self.pending_big = Some(BigOp::ClearFmt);
-            return;
+        match self.line_sel() {
+            LineSel::Cols(lo, hi) => self.clear_fmt_lines_apply(ctx, true, lo, hi),
+            LineSel::Rows(lo, hi) => self.clear_fmt_lines_apply(ctx, false, lo, hi),
+            LineSel::Cells => {
+                if self.sel_cell_count() > HUGE_SEL {
+                    self.pending_big = Some(BigOp::ClearFmt);
+                    return;
+                }
+                self.clear_fmt_apply(ctx, self.sel_range());
+            }
         }
-        self.clear_fmt_apply(ctx, self.sel_range());
+    }
+
+    /// Whole-column/row clear-format worker — drops the line records
+    /// AND every occupied cell's style in scope (Excel clears both
+    /// layers). Iterates the sparse map, not the selection area.
+    fn clear_fmt_lines_apply(&mut self, ctx: &egui::Context, cols: bool, lo: u32, hi: u32) {
+        self.run_job(
+            ctx.clone(),
+            "Clearing formats…",
+            move |mut sheet, mut undo, cancel| {
+                let mut changed = false;
+                let mut cancelled = false;
+                undo.begin_batch();
+                for line in lo..=hi {
+                    changed |= if cols {
+                        undo.record_col_style(&mut sheet, line, None)
+                    } else {
+                        undo.record_row_style(&mut sheet, line, None)
+                    };
+                }
+                let scope: Vec<CellRef> = sheet
+                    .iter_cells()
+                    .filter(|(cr, _)| {
+                        if cols {
+                            cr.col >= lo && cr.col <= hi
+                        } else {
+                            cr.row >= lo && cr.row <= hi
+                        }
+                    })
+                    .map(|(cr, _)| *cr)
+                    .collect();
+                let mut n = 0u64;
+                for cr in scope {
+                    n += 1;
+                    if n % 8192 == 0 && cancel.load(Ordering::Relaxed) {
+                        cancelled = true;
+                        break;
+                    }
+                    changed |= undo.record_style(&mut sheet, &cr, None);
+                }
+                undo.end_batch();
+                if cancelled {
+                    return JobDone::cancelled();
+                }
+                JobDone {
+                    sheet: Some(sheet),
+                    undo: Some(undo),
+                    status: "Formats cleared".into(),
+                    file_path: None,
+                    dirty: changed.then_some(true),
+                    col_w: None,
+                    widths: None,
+                    book: None,
+                }
+            },
+        );
     }
 
     fn clear_fmt_apply(&mut self, ctx: &egui::Context, range: (u32, u32, u32, u32)) {
@@ -2487,15 +2791,71 @@ impl SheetApp {
     }
 
     /// Delete key — clears contents over the selection on a worker.
+    /// Line selections iterate the sparse cell map instead of the
+    /// selection area, so a whole-column delete never hits the modal.
     fn delete_sel(&mut self, ctx: &egui::Context) {
         if self.busy {
             return;
         }
-        if self.sel_cell_count() > HUGE_SEL {
-            self.pending_big = Some(BigOp::Delete);
-            return;
+        match self.line_sel() {
+            LineSel::Cols(lo, hi) => self.delete_lines_apply(ctx, true, lo, hi),
+            LineSel::Rows(lo, hi) => self.delete_lines_apply(ctx, false, lo, hi),
+            LineSel::Cells => {
+                if self.sel_cell_count() > HUGE_SEL {
+                    self.pending_big = Some(BigOp::Delete);
+                    return;
+                }
+                self.delete_apply(ctx, self.sel_range());
+            }
         }
-        self.delete_apply(ctx, self.sel_range());
+    }
+
+    /// Whole-column/row delete worker — only occupied cells can hold
+    /// content, so clearing is a sparse sweep, not an area loop.
+    fn delete_lines_apply(&mut self, ctx: &egui::Context, cols: bool, lo: u32, hi: u32) {
+        self.run_job(
+            ctx.clone(),
+            "Recalculating…",
+            move |mut sheet, mut undo, cancel| {
+                let mut changed = false;
+                let mut cancelled = false;
+                undo.begin_batch();
+                let scope: Vec<CellRef> = sheet
+                    .iter_cells()
+                    .filter(|(cr, _)| {
+                        if cols {
+                            cr.col >= lo && cr.col <= hi
+                        } else {
+                            cr.row >= lo && cr.row <= hi
+                        }
+                    })
+                    .map(|(cr, _)| *cr)
+                    .collect();
+                let mut n = 0u64;
+                for cr in scope {
+                    n += 1;
+                    if n % 8192 == 0 && cancel.load(Ordering::Relaxed) {
+                        cancelled = true;
+                        break;
+                    }
+                    changed |= undo.record(&mut sheet, &cr, "");
+                }
+                undo.end_batch();
+                if cancelled {
+                    return JobDone::cancelled();
+                }
+                JobDone {
+                    sheet: Some(sheet),
+                    undo: Some(undo),
+                    status: "Ready".into(),
+                    file_path: None,
+                    dirty: changed.then_some(true),
+                    col_w: None,
+                    widths: None,
+                    book: None,
+                }
+            },
+        );
     }
 
     fn delete_apply(&mut self, ctx: &egui::Context, range: (u32, u32, u32, u32)) {
@@ -2544,15 +2904,67 @@ impl SheetApp {
         if self.busy {
             return;
         }
-        if self.sel_cell_count() > HUGE_SEL {
-            self.pending_big = Some(BigOp::Decimals(more));
-            return;
+        match self.line_sel() {
+            LineSel::Cols(lo, hi) => self.decimals_lines_apply(ctx, true, lo, hi, more),
+            LineSel::Rows(lo, hi) => self.decimals_lines_apply(ctx, false, lo, hi, more),
+            LineSel::Cells => {
+                if self.sel_cell_count() > HUGE_SEL {
+                    self.pending_big = Some(BigOp::Decimals(more));
+                    return;
+                }
+                self.decimals_apply(ctx, self.sel_range(), more);
+            }
         }
-        self.decimals_apply(ctx, self.sel_range(), more);
+    }
+
+    /// Whole-column/row decimal bump — a line record has no cell value
+    /// to start from, so General bumps to Fixed(1)/Fixed(0). Cells
+    /// with their own num_fmt keep it (cell layer wins); Excel's
+    /// per-cell bump under a line selection is out of scope.
+    fn decimals_lines_apply(
+        &mut self,
+        ctx: &egui::Context,
+        cols: bool,
+        lo: u32,
+        hi: u32,
+        more: bool,
+    ) {
+        self.run_job(
+            ctx.clone(),
+            "Decimals…",
+            move |mut sheet, mut undo, _cancel| {
+                let mut changed = false;
+                undo.begin_batch();
+                for line in lo..=hi {
+                    let mut st = if cols {
+                        sheet.col_style(line).copied()
+                    } else {
+                        sheet.row_style(line).copied()
+                    }
+                    .unwrap_or_default();
+                    st.num_fmt = Some(decimals_nf(st.num_fmt, 0, more));
+                    changed |= if cols {
+                        undo.record_col_style(&mut sheet, line, Some(st))
+                    } else {
+                        undo.record_row_style(&mut sheet, line, Some(st))
+                    };
+                }
+                undo.end_batch();
+                JobDone {
+                    sheet: Some(sheet),
+                    undo: Some(undo),
+                    status: "Decimals".into(),
+                    file_path: None,
+                    dirty: changed.then_some(true),
+                    col_w: None,
+                    widths: None,
+                    book: None,
+                }
+            },
+        );
     }
 
     fn decimals_apply(&mut self, ctx: &egui::Context, range: (u32, u32, u32, u32), more: bool) {
-        use rustsheet::model::NumFmt;
         self.run_job(
             ctx.clone(),
             "Decimals…",
@@ -2570,7 +2982,7 @@ impl SheetApp {
                             break 'rows;
                         }
                         let cell = CellRef { col, row };
-                        let st = sheet.style(&cell).copied().unwrap_or_default();
+                        let st = sheet.cell_style(&cell).copied().unwrap_or_default();
                         // decimals currently shown — the start point on General
                         let shown = match sheet.value(&cell) {
                             rustsheet::model::Value::Number(v) => {
@@ -2580,21 +2992,7 @@ impl SheetApp {
                             }
                             _ => 0,
                         } as u8;
-                        let step = |d: u8| {
-                            if more {
-                                d.saturating_add(1).min(9)
-                            } else {
-                                d.saturating_sub(1)
-                            }
-                        };
-                        let nf = match st.num_fmt {
-                            None => NumFmt::Fixed(step(shown)),
-                            Some(NumFmt::Fixed(d)) => NumFmt::Fixed(step(d)),
-                            Some(NumFmt::Grouped(d)) => NumFmt::Grouped(step(d)),
-                            Some(NumFmt::Currency(d, c)) => NumFmt::Currency(step(d), c),
-                            Some(NumFmt::Percent(d)) => NumFmt::Percent(step(d)),
-                            Some(NumFmt::Date) => NumFmt::Fixed(step(0)),
-                        };
+                        let nf = decimals_nf(st.num_fmt, shown, more);
                         changed |= undo.record_style(
                             &mut sheet,
                             &cell,
@@ -2633,7 +3031,9 @@ impl SheetApp {
                 let mut widest = String::new();
                 for (r, cell) in sheet.iter_cells() {
                     if r.col as usize == c {
-                        let t = cell.value.display_fmt(cell.style.as_deref());
+                        // resolved style — a column number format
+                        // changes the measured text too
+                        let t = cell.value.display_fmt(sheet.style(r).as_ref());
                         if t.chars().count() > widest.chars().count() {
                             widest = t;
                         }
@@ -2912,10 +3312,12 @@ impl SheetApp {
     /// rows/columns — copied into `Clip` so pastes can restore them.
     fn sel_styles(&self) -> Vec<Vec<Option<Style>>> {
         let (c0, c1, r0, r1) = self.sel_range();
+        // resolved styles — copied formatting reproduces the look at
+        // the paste target even when it came from row/col records
         (r0..=r1)
             .map(|row| {
                 (c0..=c1)
-                    .map(|col| self.sheet.style(&CellRef { col, row }).copied())
+                    .map(|col| self.sheet.style(&CellRef { col, row }))
                     .collect()
             })
             .collect()
@@ -3654,11 +4056,7 @@ impl eframe::App for SheetApp {
             ui.horizontal(|ui| {
                 // New-doc lives on the doc strip's "+" — no toolbar
                 // button here
-                if ui
-                    .add(egui::Button::image(
-                        egui::Image::new(egui::include_image!("../assets/open.png"))
-                            .fit_to_exact_size(egui::vec2(20.0, 20.0)),
-                    ))
+                if icon_button(ui, ToolbarAction::Open)
                     .on_hover_text("Open CSV")
                     .clicked()
                 {
@@ -3669,11 +4067,7 @@ impl eframe::App for SheetApp {
                         self.open_doc(ctx, p);
                     }
                 }
-                if ui
-                    .add(egui::Button::image(
-                        egui::Image::new(egui::include_image!("../assets/save.png"))
-                            .fit_to_exact_size(egui::vec2(20.0, 20.0)),
-                    ))
+                if icon_button(ui, ToolbarAction::Save)
                     .on_hover_text("Save")
                     .clicked()
                 {
@@ -3687,11 +4081,7 @@ impl eframe::App for SheetApp {
                         self.save_file(p);
                     }
                 }
-                if ui
-                    .add(egui::Button::image(
-                        egui::Image::new(egui::include_image!("../assets/saveas.png"))
-                            .fit_to_exact_size(egui::vec2(20.0, 20.0)),
-                    ))
+                if icon_button(ui, ToolbarAction::SaveAs)
                     .on_hover_text("Save As…")
                     .clicked()
                 {
@@ -3703,11 +4093,7 @@ impl eframe::App for SheetApp {
                         self.save_file(p);
                     }
                 }
-                if ui
-                    .add(egui::Button::image(
-                        egui::Image::new(egui::include_image!("../assets/export.png"))
-                            .fit_to_exact_size(egui::vec2(20.0, 20.0)),
-                    ))
+                if icon_button(ui, ToolbarAction::Export)
                     .on_hover_text("Export computed CSV")
                     .clicked()
                 {
@@ -3727,18 +4113,8 @@ impl eframe::App for SheetApp {
                     .unwrap_or_else(|| "Nothing to undo".into());
                 let undo_on = self.undo.can_undo() && !self.busy;
                 if ui
-                    .add_enabled(
-                        undo_on,
-                        egui::Button::image(
-                            egui::Image::new(egui::include_image!("../assets/undo.png"))
-                                .fit_to_exact_size(egui::vec2(20.0, 20.0))
-                                .tint(if undo_on {
-                                    egui::Color32::WHITE
-                                } else {
-                                    egui::Color32::from_rgba_unmultiplied(150, 150, 150, 110)
-                                }),
-                        ),
-                    )
+                    .add_enabled_ui(undo_on, |ui| icon_button(ui, ToolbarAction::Undo))
+                    .inner
                     .on_hover_text(undo_tip)
                     .clicked()
                 {
@@ -3751,18 +4127,8 @@ impl eframe::App for SheetApp {
                     .unwrap_or_else(|| "Nothing to redo".into());
                 let redo_on = self.undo.can_redo() && !self.busy;
                 if ui
-                    .add_enabled(
-                        redo_on,
-                        egui::Button::image(
-                            egui::Image::new(egui::include_image!("../assets/redo.png"))
-                                .fit_to_exact_size(egui::vec2(20.0, 20.0))
-                                .tint(if redo_on {
-                                    egui::Color32::WHITE
-                                } else {
-                                    egui::Color32::from_rgba_unmultiplied(150, 150, 150, 110)
-                                }),
-                        ),
-                    )
+                    .add_enabled_ui(redo_on, |ui| icon_button(ui, ToolbarAction::Redo))
+                    .inner
                     .on_hover_text(redo_tip)
                     .clicked()
                 {
@@ -4269,7 +4635,7 @@ impl eframe::App for SheetApp {
                 let v = self.sheet.value(&self.selected);
                 ui.label(match v {
                     Value::Empty => String::new(),
-                    _ => v.display_fmt(self.sheet.style(&self.selected)),
+                    _ => v.display_fmt(self.sheet.style(&self.selected).as_ref()),
                 });
                 ui.separator();
                 if self.busy {
@@ -4923,6 +5289,8 @@ impl eframe::App for SheetApp {
                         }
                     } else {
                         let val = self.sheet.value(&cr);
+                        // resolved style — inherits the cell's row and
+                        // column defaults (two hashmap lookups)
                         let style = self.sheet.style(&cr);
                         // styled background fill (behind text + grid lines)
                         if let Some(fill) = style.and_then(|s| s.fill_color) {
@@ -4945,7 +5313,7 @@ impl eframe::App for SheetApp {
                                 Value::Error(e) => {
                                     (e.clone(), egui::Color32::from_rgb(220, 60, 60))
                                 }
-                                _ => (val.display_fmt(style), ui.visuals().text_color()),
+                                _ => (val.display_fmt(style.as_ref()), ui.visuals().text_color()),
                             };
                             let color = style
                                 .and_then(|s| s.text_color)
@@ -4971,8 +5339,7 @@ impl eframe::App for SheetApp {
                                 egui::Align2::CENTER_CENTER => rect.center(),
                                 _ => egui::pos2(rect.left() + 4.0, rect.center().y),
                             };
-                            let st = style;
-                            let (font, faux_bold, faux_ital) = self.cell_font(st);
+                            let (font, faux_bold, faux_ital) = self.cell_font(style.as_ref());
                             // Excel overflow: text spills over empty
                             // neighbors in the alignment's direction
                             // (centered text spills both ways)
@@ -5265,13 +5632,13 @@ impl eframe::App for SheetApp {
                     if !matches!(val, Value::Empty) {
                         let (text, color) = match val {
                             Value::Error(e) => (e.clone(), egui::Color32::from_rgb(220, 60, 60)),
-                            _ => (val.display_fmt(style), ui.visuals().text_color()),
+                            _ => (val.display_fmt(style.as_ref()), ui.visuals().text_color()),
                         };
                         let color = style
                             .and_then(|s| s.text_color)
                             .map(|c| egui::Color32::from_rgb(c[0], c[1], c[2]))
                             .unwrap_or(color);
-                        let (font, faux_bold, faux_ital) = self.cell_font(style);
+                        let (font, faux_bold, faux_ital) = self.cell_font(style.as_ref());
                         let clipped = cell_p.with_clip_rect(mrect.shrink(2.0));
                         let pos = mrect.center();
                         if faux_ital {
@@ -5634,16 +6001,13 @@ impl eframe::App for SheetApp {
                     ui.add_space(8.0);
                     ui.label(egui::RichText::new("Recent changes").strong());
                     for line in [
-                        "Document tabs: open several workbooks at once",
-                        "with File > New / Open; the strip under the",
-                        "status bar shows name + dirty '*', [x] closes",
-                        "(prompts on unsaved). Ctrl+Tab cycles docs,",
-                        "Ctrl+PgUp/PgDn or Ctrl+` cycles sheets",
-                        "Status-bar selection stats: Avg/Count/Sum of",
-                        "the selection, right-aligned like Excel —",
-                        "numbers+dates feed Sum/Avg, all non-empty",
-                        "cells count; merge members aren't double-",
-                        "counted and whole columns stay instant",
+                        "Column/row formatting: click a header (or",
+                        "select all) and apply font, fill, borders or",
+                        "number format — one style record per line,",
+                        "no per-cell flood, and cells typed later",
+                        "inherit. Round-trips via xlsx <col style>",
+                        "Toolbar icons moved to the Phosphor font —",
+                        "crisp at any DPI, follows light/dark theme",
                     ] {
                         ui.label(format!("• {line}"));
                     }

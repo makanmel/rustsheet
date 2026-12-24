@@ -183,17 +183,17 @@ fn border_style_round_trips_through_undo_records() {
         undo.record_style(&mut sheet, &cell, Some(boxed));
     }
     undo.end_batch();
-    assert_eq!(sheet.style(&r("A1")).copied(), Some(boxed));
-    assert_eq!(sheet.style(&r("B2")).copied(), Some(boxed));
+    assert_eq!(sheet.cell_style(&r("A1")).copied(), Some(boxed));
+    assert_eq!(sheet.cell_style(&r("B2")).copied(), Some(boxed));
 
     assert!(undo.undo(&mut sheet, &mut []));
-    assert_eq!(sheet.style(&r("A1")), None);
-    assert_eq!(sheet.style(&r("B2")), None);
+    assert_eq!(sheet.cell_style(&r("A1")), None);
+    assert_eq!(sheet.cell_style(&r("B2")), None);
     // styled-but-empty cells are removed again on undo
     assert!(sheet.cell(&r("A1")).is_none());
 
     assert!(undo.redo(&mut sheet, &mut []));
-    let b = sheet.style(&r("B2")).and_then(|s| s.borders).unwrap();
+    let b = sheet.cell_style(&r("B2")).and_then(|s| s.borders).unwrap();
     assert_eq!(
         b.left,
         Some(BorderEdge {
@@ -274,4 +274,38 @@ fn merge_unmerge_undo_restores_merge_and_dropped_raws() {
     assert!(undo.redo(&mut sh, &mut [])); // redo = unmerge again
     assert_eq!(sh.raw(&r("B1")), "hidden");
     assert_eq!(sh.iter_merges().count(), 0);
+}
+
+#[test]
+fn undo_redo_line_styles() {
+    use rustsheet::model::Style;
+    let mut sh = Sheet::new();
+    let mut ws = Vec::<f32>::new();
+    let mut undo = UndoStack::new();
+    let bold = Style {
+        bold: true,
+        ..Default::default()
+    };
+    // a multi-column restyle is one record per column inside one batch
+    undo.begin_batch();
+    for c in 0..3 {
+        undo.record_col_style(&mut sh, c, Some(bold));
+    }
+    undo.end_batch();
+    assert!(sh.style(&r("B9")).unwrap().bold);
+    assert!(undo.undo(&mut sh, &mut ws)); // one step restores all three
+    assert_eq!(sh.style(&r("B9")), None);
+    assert!(undo.redo(&mut sh, &mut ws));
+    assert!(sh.col_style(2).is_some());
+    // a second style on the same row restores the previous record
+    undo.record_row_style(&mut sh, 5, Some(bold));
+    let ital = Style {
+        italic: true,
+        ..Default::default()
+    };
+    undo.record_row_style(&mut sh, 5, Some(ital));
+    assert!(undo.undo(&mut sh, &mut ws));
+    assert_eq!(sh.row_style(5), Some(&bold));
+    assert!(undo.undo(&mut sh, &mut ws));
+    assert_eq!(sh.row_style(5), None);
 }

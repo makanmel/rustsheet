@@ -61,19 +61,31 @@ Windows dev box. One binary `rustsheet.exe`.
 - `clippy::redundant_field_names` on `Expr::Ref { ref_: .. }` — keep the
   struct literal with the field name or silence the lint
 
-## Current state — v0.9.0 (released)
-GitHub Release v0.9.0 has `rustsheet.exe` attached (v0.8.0 = cell
-borders + Merge & Center, v0.7.0 = huge-selection guard + cancellable
-ops + fast style undo, v0.3.0 at 43d0967). v0.9.0 adds: document
-tabs — `DocTab` parks per-doc state, active doc stays on SheetApp
-fields (SheetTab pattern), strip under the status bar with dirty '*'
-and [x]/context Close, Ctrl+Tab cycles docs and Ctrl+PgUp/PgDn +
-Ctrl+` cycle sheets, Confirm::New/Open replaced by always-open-in-
-new-tab, busy-gated switches with discarded in-cell edits; status-bar
-selection stats — `Sheet::sel_stats(&[rects])` one O(#cells) pass,
-Avg/Count/Sum right-aligned on a (sel_anchor, selected, sheet_rev)
-cache key, merge-covered cells skipped, bulk raws fall back to
-`literal_value`. About/README/SPEC updated with the release.
+## Current state — v0.10.0 (released)
+GitHub Release v0.10.0 has `rustsheet.exe` attached (v0.9.0 =
+document tabs + status-bar stats, v0.8.0 = cell borders + Merge &
+Center, v0.3.0 at 43d0967). v0.10.0 adds: column/row style defaults
+— sparse row_styles/col_styles on Sheet, `style()` resolves per-field
+cell > row > column (bool fields OR — no "unset" expressible),
+`cell_style()` is the raw layer for writers; `line_sel()` routes
+header-selection restyle/borders/clear-fmt/decimals/delete to
+per-line workers writing ONE record each — retires 4e's 702M-cell
+residual; Edit::RowStyle/ColStyle undo, shift_grid remaps, xlsx
+<col style>/<row s customFormat> round-trip; Phosphor icon-font
+toolbar — `egui-phosphor` 0.9, `src/ui/icons.rs` ToolbarAction +
+icon_button, font registered inside BOTH load_system_fonts and
+spawn_font_scan (set_fonts wipes outside registrations), assets/*.png
+deleted. About/README/SPEC updated with the release.
+
+## Recent work — 2026-12-24
+- Toolbar PNG icons replaced by the Phosphor icon font (`egui-phosphor`
+  0.9 = egui 0.31): new `src/ui/icons.rs` (`ToolbarAction` + `icon_button`,
+  bin-crate module via `mod ui` in main.rs), glyphs colored via
+  `ui.visuals().text_color()` and sized 20pt so theme/HiDPI follow egui.
+  Phosphor is registered inside BOTH `load_system_fonts` and
+  `spawn_font_scan` — each rebuilds `FontDefinitions` from scratch and
+  `set_fonts` wipes anything registered outside them. Undo/redo use
+  `add_enabled_ui` so disabled greys automatically. `assets/` deleted.
 
 ## Recent work — 2026-02-13
 - Backlog 4b DONE: Merge & Center. Sheet keeps `merges` (anchor ->
@@ -520,12 +532,28 @@ cache key, merge-covered cells skipped, bulk raws fall back to
     the gate a 702M-cell apply still materializes per-cell entries —
     the real fix is 4f's row/column style defaults. Copy/cut paths
     (sel_tsv/sel_styles) still materialize per-cell on huge selections.
-4f. Column/row style defaults (the Excel-correct fix for 4e) — Style
-    lookup chains cell -> row -> column -> sheet default; Sheet keeps
-    sparse col_styles/row_styles maps. Select-all + font writes ONE
-    record, no per-cell allocation, and cells typed later inherit —
-    xlsx <col style=> round-trips it. Paint/display_fmt and
-    toolbar reads walk the chain; keep cell-level wins over row/col
+4f. DONE — column/row style defaults (retires 4e's residual). Sheet
+    keeps sparse row_styles/col_styles maps; style() resolves per-field
+    cell > row > column > default via Style::layered_over — the bool
+    fields (bold/italic) have no "unset" state so they OR through the
+    chain (a cell can't un-bold a bold row; Excel's b="0" can't be
+    expressed — documented divergence). cell_style() is the raw layer
+    for writers (restyle bases, undo, xlsx cells); style() is resolved
+    for paint/display_fmt/toolbar/sel_styles/xlsx merge anchors.
+    app.rs line_sel() detects header-click selections (r0=0&&r1=
+    VISIBLE_ROWS-1 => Cols, c0=0&&c1=VISIBLE_COLS-1 => Rows) and routes
+    restyle/borders/clear-fmt/decimals/delete to per-line workers that
+    write ONE record per line in one batch — no >1M modal, no per-cell
+    materialization. Border ops on lines keep only along-axis edges
+    (Outside on cols = left/right of first/last); All/Clear also sweep
+    occupied cells in scope (sparse iter_cells, not area). Undo:
+    Edit::RowStyle/ColStyle. shift_grid remaps both maps on insert/
+    delete. XLSX: <col style> and <row s customFormat> round-trip via
+    set_column_format/set_row_format. Pitfalls: rust_xlsxwriter merges
+    col format+width into one <col> (order irrelevant); row s without
+    customFormat means "default for NEW cells" not a row record — only
+    honored when customFormat is set. Ctrl+A still selects the USED
+    range (Cells path + gate), not the full grid. 172 tests.
 5. Freeze panes — split cell band into quadrants over existing scroll
 6. Named ranges — name->range map resolved in parser
 7. AutoFilter — header dropdown + hidden-row set
